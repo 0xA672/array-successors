@@ -45,7 +45,10 @@ jobs:
       # every public example; `cargo test` (default) does not run them.
       - run: cargo test --doc
       # Frame-size regression guard (x86_64 only; `#[ignore]`d by default).
-      - run: cargo test --test frame_size -- --ignored
+      # Must be `--release`: the RSP probe only sees the staging bytes when
+      # `array_successors` inlines into the probe, and a debug build's
+      # inflated frames would trip the bound.
+      - run: cargo test --release --test frame_size -- --ignored
 
   clippy:
     runs-on: ubuntu-latest
@@ -57,7 +60,18 @@ jobs:
       # `--all-targets` so tests/benches are linted too (catches the
       # A2/A3 class of "file exists but is never compiled" errors).
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --lib -- -W clippy::missing_panics_doc
+      # All twelve constructors already have `# Panics` sections, so this is a
+      # hard gate rather than a soft warning.
+      - run: cargo clippy --lib -- -D clippy::missing_panics_doc
+
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
 
   doc:
     runs-on: ubuntu-latest

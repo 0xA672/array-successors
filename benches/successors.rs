@@ -3,9 +3,7 @@
 //! benchmark. The `N` values here are a small sweep; a fuller
 //! `N \in {1, 4, 16, 256, 4096}` sweep is the natural follow-up.
 
-use array_successors::{
-    array_successors, array_successors_copy, array_unfold, array_unfold_copy,
-};
+use array_successors::{array_successors, array_successors_copy, array_unfold, array_unfold_copy};
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -50,14 +48,11 @@ fn bench_array_successors(c: &mut Criterion) {
     // exposes the *value-move* cost of the scratch array for real-world types.
     group.bench_function("array_successors::<String, 16>", |b| {
         b.iter(|| {
-            let arr = array_successors::<String, _, 16>(
-                "seed".to_string(),
-                |p| {
-                    let mut next = p.clone();
-                    next.push_str("_n");
-                    next
-                },
-            );
+            let arr = array_successors::<String, _, 16>("seed".to_string(), |p| {
+                let mut next = p.clone();
+                next.push_str("_n");
+                next
+            });
             black_box(arr)
         })
     });
@@ -106,13 +101,11 @@ fn bench_array_unfold(c: &mut Criterion) {
     group.bench_function("core_from_fn_cell_state::<u64, 16>", |b| {
         b.iter(|| {
             let state = Cell::new(0u64);
-            let arr: [u64; 16] = core::array::from_fn(|_|
-                {
-                    let v = state.get() + 1;
-                    state.set(v);
-                    v
-                }
-            );
+            let arr: [u64; 16] = core::array::from_fn(|_| {
+                let v = state.get() + 1;
+                state.set(v);
+                v
+            });
             black_box(arr)
         })
     });

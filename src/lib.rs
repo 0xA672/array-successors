@@ -36,10 +36,11 @@
 //!
 //! This crate fills that gap. It builds the array **on the stack** with
 //! **no redundant generator calls**, performs **zero heap allocations**,
-//! requires **no `Clone` bound**, and is fully **`no_std`**. The general
-//! constructors are **`unsafe`-free**; a `T: Copy`-specialized `_copy`
-//! family reclaims 1× stack for the dominant primitive case with a minimal,
-//! documented `core::mem::zeroed` block. Every general constructor is built
+//! requires **no `Clone` bound**, and is fully **`no_std`**. Every
+//! constructor — the general ones and the `T: Copy`-specialized `_copy`
+//! family, which reclaims 1× stack for the dominant primitive case — is
+//! **`unsafe`-free**; the crate carries `#![forbid(unsafe_code)]`.
+//! Every general constructor is built
 //! on the same safe staging pattern: a plain `[Option<T>; N]` scratch array,
 //! filled sequentially, unwrapped into the result. On any panic or early
 //! exit, the scratch array is dropped by ordinary local-variable semantics,
@@ -48,11 +49,12 @@
 //!
 //! # The core idea
 //!
-//! Threading the previous element through a plain `Option<T>` slot via
-//! [`Option::take`](https://doc.rust-lang.org/core/option/enum.Option.html#method.take)
-//! is what lets each element depend on the previous one without `clone` or
-//! an intermediate allocation. The general constructors implement this on a
-//! sequential, index-order-independent scratch loop:
+//! Threading the previous element through a plain `Option<T>` slot is what
+//! lets each element depend on the previous one without `clone` or an
+//! intermediate allocation. Each step borrows the previous slot
+//! (`staged[k - 1].as_ref()`); with NLL that borrow ends before the write to
+//! `staged[k]`, so no `Option::take` is needed. The general constructors
+//! implement this on a sequential, index-order-independent scratch loop:
 //!
 //! * The infallible pair ([`array_successors`], [`array_successors_with`])
 //!   fills a `[Option<T>; N]` slot by slot — the `Option` discriminant is
@@ -65,7 +67,7 @@
 //!   siblings) skips the `Option` staging entirely for `T: Copy`, giving
 //!   unconditionally 1× stack.
 //!
-//! No raw pointers. No `MaybeUninit` in the general path.
+//! No raw pointers, no `MaybeUninit`, and no `unsafe` anywhere.
 //!
 //! Note the deliberate cost: the general scratch array is 2–3× the result
 //! size for non-niche `T` (1× for niche `T`), and the authoritative
@@ -128,10 +130,19 @@
 //! ```
 
 #![no_std]
-// The general (non-`_copy`) constructors are strictly `unsafe`-free.
-// The `T: Copy`-specialized `_copy` family uses a minimal, documented
-// `unsafe` block for `core::mem::zeroed` (sound when `T: Copy`).
+// Every constructor — including the `T: Copy`-specialized `_copy` family — is
+// implemented without `unsafe`. The `_copy` family initialises its array with
+// `[value; N]` and relays through plain index borrows, so no uninitialised or
+// otherwise invalid value is ever constructed (a previous `mem::zeroed`
+// initialisation was unsound for `Copy` types with niche validity, such as
+// `&T`, `&dyn Trait`, and `NonZero*`).
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+// The `unit` tests use `std` (allocation, `Rc`, `catch_unwind`) even though the
+// library itself is `no_std`; the test harness links `std` regardless.
+#[cfg(test)]
+extern crate std;
 
 /// Build a `[T; N]` where the first element is `first` and each subsequent
 /// element is produced by applying `succ` to the previous element.
@@ -193,7 +204,6 @@
 /// assert_eq!(arr, [vec![1], vec![1, 1], vec![1, 1, 2]]);
 /// ```
 #[must_use]
-#[track_caller]
 #[inline]
 pub fn array_successors<T, F, const N: usize>(first: T, mut succ: F) -> [T; N]
 where
@@ -205,7 +215,11 @@ where
         for k in 1..N {
             // `staged[k - 1]` holds the previous value; the borrow ends
             // before the write to `staged[k]` (NLL).
-            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap()));
+            staged[k] = Some(succ(
+                staged[k - 1]
+                    .as_ref()
+                    .expect("array-successors: unfilled slot at relay time"),
+            ));
         }
     }
     // `expect` (not `unwrap`) so a future refactor that breaks the
@@ -258,7 +272,6 @@ where
 /// assert_eq!(res.len(), 3);
 /// ```
 #[must_use]
-#[track_caller]
 #[inline]
 pub fn array_successors_with<S, T, F, G, const N: usize>(seed: S, first: F, mut succ: G) -> [T; N]
 where
@@ -269,7 +282,11 @@ where
     if N > 0 {
         staged[0] = Some(first(&seed));
         for k in 1..N {
-            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap()));
+            staged[k] = Some(succ(
+                staged[k - 1]
+                    .as_ref()
+                    .expect("array-successors: unfilled slot at relay time"),
+            ));
         }
     }
     staged.map(|slot| slot.expect("array-successors: unfilled slot at unwrap time"))
@@ -326,7 +343,11 @@ where
     if N > 0 {
         staged[0] = Some(first);
         for k in 1..N {
-            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap())?);
+            staged[k] = Some(succ(
+                staged[k - 1]
+                    .as_ref()
+                    .expect("array-successors: unfilled slot at relay time"),
+            )?);
         }
     }
     Some(staged.map(|slot| slot.expect("array-successors: unfilled slot at unwrap time")))
@@ -374,7 +395,6 @@ where
 /// assert!(empty.is_empty());
 /// ```
 #[must_use]
-#[track_caller]
 #[inline]
 pub fn array_unfold<T, S, F, const N: usize>(mut state: S, mut f: F) -> [T; N]
 where
@@ -490,7 +510,11 @@ where
     if N > 0 {
         staged[0] = Some(first(&seed));
         for k in 1..N {
-            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap())?);
+            staged[k] = Some(succ(
+                staged[k - 1]
+                    .as_ref()
+                    .expect("array-successors: unfilled slot at relay time"),
+            )?);
         }
     }
     Some(staged.map(|slot| slot.expect("array-successors: unfilled slot at unwrap time")))
@@ -529,7 +553,6 @@ where
 /// assert_eq!(arr, [1, 2, 4, 8]);
 /// ```
 #[must_use]
-#[track_caller]
 #[inline]
 pub fn array_successors_copy<T, F, const N: usize>(first: T, mut succ: F) -> [T; N]
 where
@@ -562,9 +585,12 @@ where
 /// assert_eq!(res, [10, 11, 12, 13]);
 /// ```
 #[must_use]
-#[track_caller]
 #[inline]
-pub fn array_successors_with_copy<S, T, F, G, const N: usize>(seed: S, first: F, mut succ: G) -> [T; N]
+pub fn array_successors_with_copy<S, T, F, G, const N: usize>(
+    seed: S,
+    first: F,
+    mut succ: G,
+) -> [T; N]
 where
     T: Copy,
     F: FnOnce(&S) -> T,
@@ -585,6 +611,9 @@ where
 ///
 /// Unconditionally 1× stack; see [`array_successors_copy`] for the rationale.
 ///
+/// `f` is called **exactly `N` times** — and **zero times for `N == 0`**, which
+/// is checked before the first call.
+///
 /// # Panics
 ///
 /// If `f` panics, the panic propagates; the partially filled array is
@@ -599,13 +628,20 @@ where
 /// assert_eq!(sums, [1, 2, 3, 4]);
 /// ```
 #[must_use]
-#[track_caller]
 #[inline]
 pub fn array_unfold_copy<T, S, F, const N: usize>(mut state: S, mut f: F) -> [T; N]
 where
     T: Copy,
     F: FnMut(&mut S) -> T,
 {
+    if N == 0 {
+        // `f` is a closure and must not be called for `N == 0` — every other
+        // constructor in this crate guarantees zero closure calls, and the
+        // README states it. See `try_array_successors_with_copy` for why the
+        // `from_fn` idiom is the only way to write `[T; 0]` under a generic
+        // `N`.
+        return core::array::from_fn(|_| unreachable!());
+    }
     // Safe: the first value is produced once, then used to initialise the
     // whole array (a single `T: Copy` store replicated N times — the same
     // primitive as `[v; N]`), then overwritten slot by slot. No
@@ -622,6 +658,9 @@ where
 ///
 /// Unconditionally 1× stack with early exit on the first `None`; see
 /// [`array_successors_copy`] for the rationale.
+///
+/// `succ` is called **at most `N - 1` times** (zero for `N <= 1`) and is **not
+/// called again** once it returns `None`.
 ///
 /// # Panics
 ///
@@ -643,16 +682,11 @@ where
     T: Copy,
     F: FnMut(&T) -> Option<T>,
 {
-    if N == 0 {
-        // `[T; 0]` is ZST; `from_fn` never calls the closure.
-        return Some(core::array::from_fn(|_| unreachable!()));
-    }
-    // Safe: `T: Copy` and `succ` returns `Option<T>`, so every slot is
-    // either filled by `succ` or the function returns `None` before the
-    // final `map`. The `zeroed` initial value is only read via `&T`
-    // (the relay borrow) and is never observed by the caller.
-    let mut arr: [T; N] = unsafe { core::mem::zeroed() };
-    arr[0] = first;
+    // `[first; N]` is a single `T: Copy` store replicated `N` times: no
+    // `unsafe`, no uninitialised (or otherwise invalid) `T` is ever created.
+    // For `N == 0` it is empty and `succ` is never called, so no guard is
+    // needed here.
+    let mut arr = [first; N];
     for k in 1..N {
         arr[k] = succ(&arr[k - 1])?;
     }
@@ -663,6 +697,9 @@ where
 ///
 /// Unconditionally 1× stack with early exit; see [`array_successors_copy`]
 /// for the rationale.
+///
+/// `first` is called **exactly once** (never for `N == 0`), `succ` **at most
+/// `N - 1` times**, and neither is called again after `succ` returns `None`.
 ///
 /// # Panics
 ///
@@ -691,12 +728,13 @@ where
     G: FnMut(&T) -> Option<T>,
 {
     if N == 0 {
-        // `N == 0` → `[T; 0]` is a zero-sized array; `from_fn` never calls
-        // the closure, so no value of `T` is actually produced.
+        // `first` is a closure, so it must not run. `[T; 0]` cannot be written
+        // as a literal `[]` under a generic `N` (length mismatch), hence the
+        // `from_fn` idiom: `from_fn` never invokes the closure for `N == 0`,
+        // so the `unreachable!()` is genuinely unreachable.
         return Some(core::array::from_fn(|_| unreachable!()));
     }
-    let mut arr: [T; N] = unsafe { core::mem::zeroed() };
-    arr[0] = first(&seed);
+    let mut arr = [first(&seed); N];
     for k in 1..N {
         arr[k] = succ(&arr[k - 1])?;
     }
@@ -707,6 +745,9 @@ where
 ///
 /// Unconditionally 1× stack with early exit; see [`array_successors_copy`]
 /// for the rationale.
+///
+/// `f` is called **at most `N` times** (zero for `N == 0`) and is **not called
+/// again** once it returns `None`.
 ///
 /// # Panics
 ///
@@ -732,17 +773,17 @@ where
     F: FnMut(&mut S) -> Option<T>,
 {
     if N == 0 {
-        // `N == 0` → `[T; 0]` is a zero-sized array; `from_fn` never calls
-        // the closure, so no value of `T` is actually produced.
+        // `f` is a closure, so it must not run. See
+        // `try_array_successors_with_copy` for why the `from_fn` idiom is the
+        // only way to write `[T; 0]` under a generic `N`.
         return Some(core::array::from_fn(|_| unreachable!()));
     }
-    let mut arr: [T; N] = unsafe { core::mem::zeroed() };
-    for slot in &mut arr {
+    let mut arr = [f(&mut state)?; N];
+    for slot in &mut arr[1..] {
         *slot = f(&mut state)?;
     }
     Some(arr)
 }
 
 #[cfg(test)]
-#[path = "unit.rs"]
 mod unit;

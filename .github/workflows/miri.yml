@@ -18,10 +18,28 @@ jobs:
           toolchain: nightly
           components: miri
       - name: Run unit tests under Miri
-        # `-Zmiri-strict-provenance` is free here because the general
-        # constructors are `unsafe`-free and the `_copy` family's minimal
-        # `core::mem::zeroed` block is sound under strict provenance.
-        # The `-Zmiri-stack-size` bump matters for the staging-array tests.
+        # The crate is `#![forbid(unsafe_code)]` (no raw pointers, no
+        # `MaybeUninit`, no `mem::zeroed`), so strict provenance is free.
+        # `-Zmiri-strict-provenance` is being folded into
+        # `-Zmiri-provenance=strict` on recent nightlies; migrate when the
+        # pinned nightly moves. The `-Zmiri-stack-size` bump matters for the
+        # staging-array tests. Miri's default leak checking stays ON: the tests
+        # no longer leak (`Rc<Cell>` instead of `Box::leak`).
         env:
           MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-stack-size=16777216
+        run: cargo +nightly miri test --lib
+
+  # Tree Borrows is a second, independent aliasing model: it catches UB classes
+  # that Stacked Borrows (the default) does not, and vice versa.
+  miri-tree-borrows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: miri
+      - name: Run unit tests under Miri (Tree Borrows)
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-stack-size=16777216
         run: cargo +nightly miri test --lib

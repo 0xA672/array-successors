@@ -23,9 +23,9 @@ central credit belongs.
 `array_successors` is that idea, packaged behind a documented API. The
 `array_successors_with`, `try_array_successors`, `try_array_successors_with`,
 `array_unfold`, and `try_array_unfold` variants are additions on top of it.
-All six constructors are built on the **same safe staging pattern**: a
-`[Option<T>; N]` scratch array, filled sequentially, unwrapped into the
-result. This makes every constructor **order-independent** (no reliance on
+The six general constructors are built on the **same safe staging pattern**:
+a `[Option<T>; N]` scratch array, filled sequentially, unwrapped into the
+result. This makes them **order-independent** (no reliance on
 `core::array::from_fn`'s index order) and **panic-clean unconditionally** —
 already-produced elements are dropped exactly once via ordinary local
 variable semantics, regardless of toolchain version.
@@ -132,11 +132,12 @@ All twelve return `[]` / `Some([])` for `N == 0` without calling any closure
 
 ## How it works
 
-Every constructor is built on the same pattern — a `[Option<T>; N]` scratch
-array, filled sequentially, unwrapped into the result. This is what makes
-every constructor **order-independent** and **panic-clean unconditionally**
+Every *general* constructor is built on the same pattern — a `[Option<T>; N]`
+scratch array, filled sequentially, unwrapped into the result. This is what
+makes them **order-independent** and **panic-clean unconditionally**
 (already-produced elements are dropped exactly once via the scratch array's
-ordinary local drop — no toolchain version dependency).
+ordinary local drop — no toolchain version dependency). The `T: Copy`
+`_copy` family needs no staging at all: it fills `[value; N]` directly.
 
 ### The infallible pair (`array_successors`, `array_successors_with`)
 
@@ -186,9 +187,12 @@ layout-dependent in-place folding:
 
 | `T` | `N = 4096` (general) | `N = 4096` (`_copy`) |
 |---|---|---|
-| `u64` (non-niche) | 64–96 KiB (2–3×) | **32 KiB (1×)** |
-| `String` / `Vec<_>` (niche) | 128 KiB (1×, folded) | n/a (`String` is not `Copy`) |
-| `&T` / `NonZero*` / `Option<T>` (niche) | 32 KiB (1×) | n/a |
+| `u64` (8 B, non-niche) | 64–96 KiB (2–3×) | **32 KiB (1×)** |
+| `String` / `Vec<_>` (24 B, niche) | 96 KiB (1×, folded) | n/a (`String` is not `Copy`) |
+| `&T` / `NonZero*` / `Option<T>` (8 B, niche) | 32 KiB (1×) | n/a |
+
+*Element sizes are `size_of::<T>()` (8 B for `u64`, 24 B for `String`/`Vec`);
+the `N = 4096` column is `size_of::<T>() * 4096`.*
 
 *For non-niche `T` the general path is 2–3× the result size; the
 `T: Copy`-specialized `_copy` family (`array_successors_copy`,
@@ -203,8 +207,8 @@ per-target measurement is the generated assembly (`cargo asm`).*
   permanently excludes for the general (non-`Copy`) path. The 2–3×
   staging cost for non-niche `T` is the price of staying in safe Rust.
   The `T: Copy`-specialized `_copy` family reclaims the 1×-stack
-  property for the dominant primitive case without `unsafe` (it uses a
-  minimal, documented `core::mem::zeroed` block). For niche types the
+  property for the dominant primitive case without `unsafe` (a plain
+  `[value; N]` initialisation). For niche types the
   general path already costs the same as the result array.
 * **`Copy` autoref specialisation on the general constructor** (rather
   than a separate `_copy` API): the `_copy` family is shipped as
@@ -226,6 +230,16 @@ per-target measurement is the generated assembly (`cargo asm`).*
   without `T: Copy` (the `_copy` family) or `unsafe` (the `MaybeUninit`
   design above). The general path is at the safe-Rust floor. Recorded
   as a known limit; do not pursue.
+* **Beating the `2N - 1` store floor of the `_copy` family**: `_copy`
+  performs `N` stores for `[value; N]` plus `N - 1` relay overwrites. The
+  pre-stores for slots `>= 1` are dead, but LLVM cannot prove it across
+  the opaque `succ(&arr[k - 1])` call (the callee may read `arr[k]`); with
+  inlined closures it folds them away and lands at ≈`N` stores. Every
+  alternative loses: a `MaybeUninit` init needs `unsafe`, an
+  `FnMut(&mut S, &mut T)`-out API still pays the `N` init stores, and an
+  in-place `[Option<T>; N]` → `[T; N]` transpose needs `ptr::copy`
+  (overlapping moves). `2N - 1` stores (≈`N` once `succ` is inlined) is
+  the safe-Rust optimum, not an oversight.
 * **Index-aware `FnMut(usize, &T)` variants or a `collect_array` sugar
   trait**: API surface without a use case. The twelve constructors form
   the complete lattice {infallible, fallible} × {relay, seed-first,
@@ -238,9 +252,9 @@ per-target measurement is the generated assembly (`cargo asm`).*
 ## Features
 
 * `no_std` by default — only depends on `core`, zero dependencies.
-* General constructors are **`unsafe`-free**; the `T: Copy`-specialized
-  `_copy` family uses a minimal, documented `core::mem::zeroed` block
-  (sound when `T: Copy`).
+* **100% safe Rust** — the crate carries `#![forbid(unsafe_code)]`, the
+  `T: Copy`-specialized `_copy` family included (it initialises with
+  `[value; N]`, never with `core::mem::zeroed`).
 * Zero heap allocations; the array is built on the stack.
 * No `Clone` / `Copy` bound on `T` (general path); `T: Copy` optional for
   the 1×-stack `_copy` path.
