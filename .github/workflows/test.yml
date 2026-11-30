@@ -44,6 +44,8 @@ jobs:
       # Doctests are the executable spec for the `_with` seed shapes and
       # every public example; `cargo test` (default) does not run them.
       - run: cargo test --doc
+      # Frame-size regression guard (x86_64 only; `#[ignore]`d by default).
+      - run: cargo test --test frame_size -- --ignored
 
   clippy:
     runs-on: ubuntu-latest

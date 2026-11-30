@@ -3,8 +3,11 @@
 //! benchmark. The `N` values here are a small sweep; a fuller
 //! `N \in {1, 4, 16, 256, 4096}` sweep is the natural follow-up.
 
-use array_successors::{array_successors, array_unfold};
+use array_successors::{
+    array_successors, array_successors_copy, array_unfold, array_unfold_copy,
+};
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use std::cell::Cell;
 use std::hint::black_box;
 
 fn bench_array_successors(c: &mut Criterion) {
@@ -59,6 +62,14 @@ fn bench_array_successors(c: &mut Criterion) {
         })
     });
 
+    // `T: Copy`-specialized: unconditionally 1× stack, no `Option` relay.
+    group.bench_function("array_successors_copy::<u64, 16>", |b| {
+        b.iter(|| {
+            let arr = array_successors_copy::<u64, _, 16>(1u64, |p| p + 1);
+            black_box(arr)
+        })
+    });
+
     group.finish();
 }
 
@@ -72,6 +83,36 @@ fn bench_array_unfold(c: &mut Criterion) {
                 *acc += 1;
                 *acc
             });
+            black_box(arr)
+        })
+    });
+
+    // `T: Copy`-specialized: 1× stack, no `Option` relay.
+    group.bench_function("array_unfold_copy::<u64, 16>", |b| {
+        b.iter(|| {
+            let arr = array_unfold_copy::<u64, u64, _, 16>(0u64, |acc| {
+                *acc += 1;
+                *acc
+            });
+            black_box(arr)
+        })
+    });
+
+    // Baseline: the "natural" way users build a state-machine array today —
+    // `core::array::from_fn` with a `Cell`-captured mutable state. This is
+    // the head-to-head the crate needs to win. Note `from_fn`'s panic
+    // behaviour depends on the std `Guard` machinery (which has changed
+    // across rustc versions) — exactly the dependency the crate removes.
+    group.bench_function("core_from_fn_cell_state::<u64, 16>", |b| {
+        b.iter(|| {
+            let state = Cell::new(0u64);
+            let arr: [u64; 16] = core::array::from_fn(|_|
+                {
+                    let v = state.get() + 1;
+                    state.set(v);
+                    v
+                }
+            );
             black_box(arr)
         })
     });

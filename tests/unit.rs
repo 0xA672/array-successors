@@ -3,11 +3,13 @@
 
 use crate::{
     array_successors, array_successors_with, array_unfold,
+    array_successors_copy, array_successors_with_copy, array_unfold_copy,
     try_array_successors, try_array_successors_with, try_array_unfold,
+    try_array_successors_copy, try_array_successors_with_copy, try_array_unfold_copy,
 };
 use std::cell::Cell;
-use std::mem::ManuallyDrop;
 use std::panic::AssertUnwindSafe;
+use std::marker::PhantomData;
 
 /// A value that records its own construction and destruction.
 #[derive(Clone, Debug, PartialEq)]
@@ -122,21 +124,22 @@ fn try_successors_with_drop_on_early_exit() {
 fn panic_in_succ_is_clean() {
     let live = Box::leak(Box::new(Cell::new(0)));
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let _keep: ManuallyDrop<[DropCounted; 4]> =
-            ManuallyDrop::new(array_successors(
-                DropCounted::new(0, live),
-                |prev: &DropCounted| {
-                    if prev.value == 2 {
-                        std::panic::panic_any("boom");
-                    }
-                    DropCounted::new(prev.value + 1, live)
-                },
-            ));
+        // `ManuallyDrop` is deliberately absent: the panic originates inside
+        // `array_successors` itself, so the scratch array's ordinary local
+        // drop is what must clean up the already-produced elements. The
+        // `live.get() == 0` assertion after the catch verifies exactly that.
+        let _ = array_successors(
+            DropCounted::new(0, live),
+            |prev: &DropCounted| {
+                if prev.value == 2 {
+                    std::panic::panic_any("boom");
+                }
+                DropCounted::new(prev.value + 1, live)
+            },
+        );
         unreachable!()
     }));
     assert!(result.is_err(), "panic must propagate");
-    // Elements 0, 1, 2 were constructed before the panic at value 3; the
-    // scratch array drops all 3 on unwind.
     assert_eq!(live.get(), 0, "no leaked elements after clean unwind");
 }
 
@@ -144,17 +147,16 @@ fn panic_in_succ_is_clean() {
 fn panic_in_succ_with_is_clean() {
     let live = Box::leak(Box::new(Cell::new(0)));
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let _keep: ManuallyDrop<[DropCounted; 4]> =
-            ManuallyDrop::new(array_successors_with(
-                0u64,
-                |seed| DropCounted::new(*seed, live),
-                |prev: &DropCounted| {
-                    if prev.value == 2 {
-                        std::panic::panic_any("boom");
-                    }
-                    DropCounted::new(prev.value + 1, live)
-                },
-            ));
+        let _ = array_successors_with(
+            0u64,
+            |seed| DropCounted::new(*seed, live),
+            |prev: &DropCounted| {
+                if prev.value == 2 {
+                    std::panic::panic_any("boom");
+                }
+                DropCounted::new(prev.value + 1, live)
+            },
+        );
         unreachable!()
     }));
     assert!(result.is_err());
@@ -199,14 +201,13 @@ fn panic_in_try_unfold_is_clean() {
 fn panic_in_unfold_is_clean() {
     let live = Box::leak(Box::new(Cell::new(0)));
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let _keep: ManuallyDrop<[DropCounted; 4]> =
-            ManuallyDrop::new(array_unfold(0u64, |v| {
-                *v += 1;
-                if *v == 3 {
-                    std::panic::panic_any("boom");
-                }
-                DropCounted::new(*v, live)
-            }));
+        let _ = array_unfold(0u64, |v| {
+            *v += 1;
+            if *v == 3 {
+                std::panic::panic_any("boom");
+            }
+            DropCounted::new(*v, live)
+        });
         unreachable!()
     }));
     assert!(result.is_err());
@@ -421,4 +422,147 @@ fn fibonacci_unfold() {
         out
     });
     assert_eq!(fib, [0, 1, 1, 2, 3, 5, 8, 13]);
+}
+
+// ── 3.1: `PhantomData` payload (ZST with niche) ────────────────────────────
+
+#[test]
+fn phantom_payload() {
+    let a: [PhantomData<&'static u32>; 3] =
+        array_successors(PhantomData, |_| PhantomData);
+    assert_eq!(a.len(), 3);
+    let b: Option<[PhantomData<&'static u32>; 2]> =
+        try_array_unfold((), |_| Some(PhantomData));
+    assert!(b.is_some());
+}
+
+// ── 3.2: shared-reference payload (niche: `Option<&T>` ≡ `&T`) ─────────────
+
+#[test]
+fn reference_payload() {
+    static X: i32 = 42;
+    let a: [&'static i32; 3] = array_successors(&X, |_| &X);
+    assert!(a.iter().all(|r| std::ptr::eq(*r, &X)));
+}
+
+// ── 3.3: `ManuallyDrop<String>` payload (no drop glue, not `Copy`) ─────────
+
+#[test]
+fn manually_drop_string_payload() {
+    let a: [ManuallyDrop<String>; 3] = array_successors(
+        ManuallyDrop::new(String::new()),
+        |prev| {
+            let mut s = String::with_capacity(prev.len() + 1);
+            s.push_str(prev);
+            s.push('x');
+            ManuallyDrop::new(s)
+        },
+    );
+    // All 3 slots filled; drop them (the `ManuallyDrop` wrapper is a no-op
+    // for the inner `String`, but the staging array's `Option` drop must
+    // still run exactly once per slot).
+    for slot in a.iter() {
+        // `String` inside `ManuallyDrop` is not dropped; just verify the
+        // relay worked.
+        let _ = slot.as_inner();
+    }
+}
+
+// ── 3.4: large-`N` smoke test ────────────────────────────────────────────────
+
+#[test]
+#[ignore = "requires 128 KiB+ main-thread stack; run with `ulimit -s unlimited`"]
+fn large_n_smoke() {
+    let a: [u64; 8192] = array_successors(0u64, |p| p.wrapping_add(1));
+    assert_eq!(a[8191], 8191);
+
+    let b: Option<[u64; 4096]> = try_array_unfold(0u64, |v| {
+        *v = v.wrapping_add(1);
+        Some(*v)
+    });
+    assert!(b.is_some());
+}
+
+// ── 2.2: `T: Copy`-specialized family ────────────────────────────────────────
+
+#[test]
+fn copy_successors() {
+    let a = array_successors_copy(1u64, |p| p * 2);
+    assert_eq!(a, [1, 2, 4, 8]);
+
+    let b: [i32; 0] = array_successors_copy(0, |_| 1);
+    assert!(b.is_empty());
+
+    let c: [i32; 1] = array_successors_copy(42, |_| unreachable!());
+    assert_eq!(c, [42]);
+}
+
+#[test]
+fn copy_successors_with() {
+    let a: [i32; 5] = array_successors_with_copy(1, |s| s * 10, |p| p + 1);
+    assert_eq!(a, [10, 11, 12, 13, 14]);
+
+    let b: [i32; 0] = array_successors_with_copy(7, |_| 0, |_| 1);
+    assert!(b.is_empty());
+}
+
+#[test]
+fn copy_unfold() {
+    let a = array_unfold_copy(0u32, |acc| {
+        *acc += 1;
+        *acc
+    });
+    assert_eq!(a, [1, 2, 3, 4]);
+
+    let b: [u8; 0] = array_unfold_copy(999u32, |_| 1u8);
+    assert!(b.is_empty());
+}
+
+#[test]
+fn try_copy_successors() {
+    let a: Option<[i32; 4]> = try_array_successors_copy(1, |p| Some(p + 1));
+    assert_eq!(a, Some([1, 2, 3, 4]));
+
+    let b: Option<[i32; 5]> = try_array_successors_copy(1, |p| {
+        if *p >= 3 {
+            None
+        } else {
+            Some(p + 1)
+        }
+    });
+    assert_eq!(b, None);
+
+    let c: Option<[i32; 0]> = try_array_successors_copy(0, |_| None);
+    assert_eq!(c, Some([]));
+}
+
+#[test]
+fn try_copy_successors_with() {
+    let a: Option<[i32; 4]> = try_array_successors_with_copy(1, |s| s * 10, |p| Some(p + 1));
+    assert_eq!(a, Some([10, 11, 12, 13]));
+
+    let b: Option<[i32; 0]> = try_array_successors_with_copy(7, |_| 0, |_| None);
+    assert_eq!(b, Some([]));
+}
+
+#[test]
+fn try_copy_unfold() {
+    let a: Option<[i32; 4]> = try_array_unfold_copy(0, |acc| {
+        *acc += 1;
+        Some(*acc)
+    });
+    assert_eq!(a, Some([1, 2, 3, 4]));
+
+    let b: Option<[i32; 5]> = try_array_unfold_copy(0, |acc| {
+        *acc += 1;
+        if *acc > 3 {
+            None
+        } else {
+            Some(*acc)
+        }
+    });
+    assert_eq!(b, None);
+
+    let c: Option<[i32; 0]> = try_array_unfold_copy(0, |_| None);
+    assert_eq!(c, Some([]));
 }

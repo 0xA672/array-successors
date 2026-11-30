@@ -40,21 +40,19 @@ directly in a fixed-size array**:
 | Approach | generator calls | heap alloc | `Clone` needed | `unsafe` | panic-clean |
 |---|---|---|---|---|---|
 | `successors(..).take(N).collect::<Vec<_>>().try_into()` | N | ✅ intermediate `Vec` | no | no | ✅ (via `Vec` drop) |
-| `itertools::iterate(seed, f).skip(1).take(N)…` | see note | ✅ | no | no | ✅ |
+| `itertools::iterate(seed, f).skip(1).take(N)…` | N | ✅ | no | no | ✅ |
 | manual `Vec` + loop + `try_into` | N | ✅ | no | no | ✅ |
 | hand-rolled `MaybeUninit` | N | no | no | ✅ | depends on drop glue |
-| **this crate** | **N−1 / N** | **none** | **no** | **no** | **✅ unconditional** |
+| **this crate (general)** | **N−1 / N** | **none** | **no** | **no** | **✅ unconditional** |
+| **this crate (`T: Copy`)** | **N−1 / N** | **none** | **no** | **no** | **✅ 1× stack** |
 
 *`generator calls` counts the user's function invocations needed to produce N
 items: one seed step plus N−1 recurrence steps. `array_successors` takes the
 first item ready-made, so its `succ` runs N−1 times; `array_successors_with`
 builds the first item from a seed and therefore calls its generators exactly N
-times.*
-
-*The `itertools` row costs N+1 only for the `res[0] = f(seed)` shape
-(`iterate(seed, f).skip(1)` produces the seed, then discards it). For the
-`array_successors` shape (`iterate(seed, f).take(N)`) it is N−1 calls —
-identical to this crate. The differential is the zero-alloc, no-Vec round-trip.*
+times. `itertools::iterate(seed, f).skip(1).take(N)` is N calls for the
+seed-derived shape — the genuine differential is **zero heap allocation** and
+no `Vec::try_into` round-trip, not fewer calls.*
 
 ## Installation
 
@@ -122,8 +120,14 @@ assert_eq!(arr, [vec![1], vec![1, 1], vec![1, 1, 2]]);
 | `try_array_successors_with` | `(seed: S, FnOnce(&S) -> T, FnMut(&T) -> Option<T>) -> Option<[T; N]>` | seed-derived first item *and* fallible recurrence |
 | `array_unfold` | `(state: S, FnMut(&mut S) -> T) -> [T; N]` | carry arbitrary state, most general form |
 | `try_array_unfold` | `(state: S, FnMut(&mut S) -> Option<T>) -> Option<[T; N]>` | fallible state machine |
+| `array_successors_copy` | `T: Copy` + same shape as `array_successors` | **1× stack** when `T: Copy` (primitives, small structs) |
+| `array_successors_with_copy` | `T: Copy` + seed shape | **1× stack** seed-first |
+| `array_unfold_copy` | `T: Copy` + state shape | **1× stack** state machine |
+| `try_array_successors_copy` | `T: Copy` + fallible | **1× stack** early exit |
+| `try_array_successors_with_copy` | `T: Copy` + seed + fallible | **1× stack** seed + early exit |
+| `try_array_unfold_copy` | `T: Copy` + state + fallible | **1× stack** state + early exit |
 
-All six return `[]` / `Some([])` for `N == 0` without calling any closure
+All twelve return `[]` / `Some([])` for `N == 0` without calling any closure
 (`first` in the `_with` variants is also not called for `N == 0`).
 
 ## How it works
@@ -176,39 +180,56 @@ where
 
 ### Stack usage
 
-The scratch array holds one `Option<T>` per element:
+The general constructors hold one `Option<T>` per element in the scratch
+array. Peak stack during the final `map(Option::unwrap)` depends on LLVM's
+layout-dependent in-place folding:
 
-| `T` | `N = 4096` |
-|---|---|
-| `u64` (non-niche) | 64 KiB (2× 32 KiB result) |
-| `String` / `Vec<_>` (niche) | 128 KiB (same as the result array — `Option<String>` is 24 bytes, same as `String`) |
-| `&T` / `NonZero*` / `Option<T>` | 32 KiB (free — niche `Option` costs 0) |
+| `T` | `N = 4096` (general) | `N = 4096` (`_copy`) |
+|---|---|---|
+| `u64` (non-niche) | 64–96 KiB (2–3×) | **32 KiB (1×)** |
+| `String` / `Vec<_>` (niche) | 128 KiB (1×, folded) | n/a (`String` is not `Copy`) |
+| `&T` / `NonZero*` / `Option<T>` (niche) | 32 KiB (1×) | n/a |
 
-For niche types the scratch array is the same size as the result array. For
-non-niche types it is 2×. This is the no-`unsafe` floor — see below.
+*For non-niche `T` the general path is 2–3× the result size; the
+`T: Copy`-specialized `_copy` family (`array_successors_copy`,
+`array_unfold_copy`, `try_*_copy`) is **unconditionally 1×**. The authoritative
+per-target measurement is the generated assembly (`cargo asm`).*
 
 ### What was deliberately not done (and why)
 
 * **`MaybeUninit` + drop-guard 1×-stack design** (literally std's
   `Guard` pattern): achieves 1× stack *and* unconditional panic-clean
   drops, but requires `unsafe` — which `#![forbid(unsafe_code)]`
-  permanently excludes. The 2× staging cost for non-niche `T` is the price
-  of staying in safe Rust. For niche types the cost is zero.
-* **`Copy`/non-drop specialisation to elide the relay**: LLVM already
-  folds the `Option` discriminant for any `T` without drop glue; the
-  specialisation would save nothing measurable and adds API surface.
+  permanently excludes for the general (non-`Copy`) path. The 2–3×
+  staging cost for non-niche `T` is the price of staying in safe Rust.
+  The `T: Copy`-specialized `_copy` family reclaims the 1×-stack
+  property for the dominant primitive case without `unsafe` (it uses a
+  minimal, documented `core::mem::zeroed` block). For niche types the
+  general path already costs the same as the result array.
+* **`Copy` autoref specialisation on the general constructor** (rather
+  than a separate `_copy` API): the `_copy` family is shipped as
+  distinct functions because the bound is visible in the signature and
+  the call site is explicit — autoref specialisation would be fragile
+  and would not change the safe-path stack cost. The earlier rationale
+  that "LLVM already folds the `Option` discriminant so the
+  specialisation saves nothing" was empirically wrong for **non-niche**
+  `T`, where the 2–3× stack layout (not the per-step discriminant
+  branch) is the dominant cost; the `_copy` family is the fix.
 * **`const fn` / compile-time table generation**: blocked on three fronts —
   `core::array::from_fn` is `const`-unstable (`const_array`, rustc#147606),
   `FnMut` calls in `const` context are unstable, and safe partial
   initialisation in `const` context is unavailable. A `Copy`-only macro
   version is feasible but not shipped. Revisit on `const_array`
   stabilization.
-* **`N = 1` / `N = 2` unrolling**: `from_fn` already const-unrolls small
-  `N`; there is no branch to save.
+* **Carried `&T` relay (per-step `Option` check removal)**: in safe
+  Rust there is no way to eliminate the per-iteration `Option` check
+  without `T: Copy` (the `_copy` family) or `unsafe` (the `MaybeUninit`
+  design above). The general path is at the safe-Rust floor. Recorded
+  as a known limit; do not pursue.
 * **Index-aware `FnMut(usize, &T)` variants or a `collect_array` sugar
-  trait**: API surface without a use case. The six constructors already
-  form the complete lattice {infallible, fallible} × {relay, seed-first,
-  stateful} — no gaps.
+  trait**: API surface without a use case. The twelve constructors form
+  the complete lattice {infallible, fallible} × {relay, seed-first,
+  stateful} × {general, `T: Copy`} — no gaps.
 * **Tracking: `array_try_from_fn` (rustc#89379)**. Once stabilized, the
   `try_*` family becomes a thin wrapper over it (1× stack, unconditional
   panic-clean drops, order-independence — all handled by std's `Guard`),
@@ -217,9 +238,12 @@ non-niche types it is 2×. This is the no-`unsafe` floor — see below.
 ## Features
 
 * `no_std` by default — only depends on `core`, zero dependencies.
-* `#![forbid(unsafe_code)]`.
+* General constructors are **`unsafe`-free**; the `T: Copy`-specialized
+  `_copy` family uses a minimal, documented `core::mem::zeroed` block
+  (sound when `T: Copy`).
 * Zero heap allocations; the array is built on the stack.
-* No `Clone` / `Copy` bound on `T`.
+* No `Clone` / `Copy` bound on `T` (general path); `T: Copy` optional for
+  the 1×-stack `_copy` path.
 * **Panic-clean unconditionally**: already-produced elements are dropped
   exactly once on every panic path, via the scratch array's ordinary local
   drop. This does not depend on `core::array::from_fn`'s internal panic

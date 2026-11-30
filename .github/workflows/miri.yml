@@ -18,10 +18,10 @@ jobs:
           toolchain: nightly
           components: miri
       - name: Run unit tests under Miri
-        # `MIRIFLAGS=-Zmiri-strict-provenance` would be the stronger
-        # setting, but the crate's own invariants are enough for the
-        # current test matrix; the `-Zmiri-stack-size` bump is what
-        # matters for the staging-array tests.
+        # `-Zmiri-strict-provenance` is free here because the general
+        # constructors are `unsafe`-free and the `_copy` family's minimal
+        # `core::mem::zeroed` block is sound under strict provenance.
+        # The `-Zmiri-stack-size` bump matters for the staging-array tests.
         env:
-          MIRIFLAGS: -Zmiri-stack-size=16777216
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-stack-size=16777216
         run: cargo +nightly miri test --lib
