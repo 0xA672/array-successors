@@ -1,0 +1,34 @@
+[package]
+name = "array-successors"
+version = "0.1.0"
+edition = "2021"
+authors = ["0xA672"]
+license = "MIT OR Apache-2.0"
+description = "`std::iter::successors` but for fixed-size arrays `[T; N]`: zero-alloc, no_std, no redundant calls, no clone."
+repository = "https://github.com/0xA672/array-successors"
+homepage = "https://github.com/0xA672/array-successors"
+documentation = "https://docs.rs/array-successors"
+readme = "README.md"
+keywords = ["array", "successors", "iterate", "no_std", "fixed-size"]
+categories = ["algorithms", "no-std", "data-structures"]
+rust-version = "1.63"
+exclude = ["/target", "*.swp", ".DS_Store"]
+
+# Everything is built on `core`, so the crate is inherently `no_std` and needs
+# no feature flags. A `std` feature will be introduced only if an API that
+# actually depends on std is added.
+[dependencies]
+
+# Benchmarks only; not required for the library or tests.
+# criterion 0.5 with default-features = false drops rayon/plotters so the
+# dev-dependency tree stays MSRV-reasonable.
+[dev-dependencies.criterion]
+version = "0.5"
+default-features = false
+
+[[bench]]
+name = "successors"
+harness = false
+
+[package.metadata.docs.rs]
+all-features = true

@@ -1,0 +1,72 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # MSRV: build-only. `cargo test --lib` would pull in dev-deps (criterion,
+  # whose transitive `clap` requires rustc >= 1.74), so the MSRV gate is
+  # build-only. The shipped library code is genuinely 1.63-clean (no
+  # language feature above 1.63 is used: `const N: usize` generics,
+  # `core::array::from_fn` (1.63), `Option::map` (1.0), NLL borrows).
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.63.0
+      - run: cargo check --lib
+      - run: cargo build --lib
+
+  no-std:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          targets: thumbv7em-none-eabi
+      - run: cargo build --lib --target thumbv7em-none-eabi
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --lib
+      # Doctests are the executable spec for the `_with` seed shapes and
+      # every public example; `cargo test` (default) does not run them.
+      - run: cargo test --doc
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          components: clippy
+      # `--all-targets` so tests/benches are linted too (catches the
+      # A2/A3 class of "file exists but is never compiled" errors).
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --lib -- -W clippy::missing_panics_doc
+
+  doc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo doc --lib --no-deps
+      # Intra-link-heavy docs: catch rotted links at PR time.
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --lib --no-deps
+
+  # `cargo package` would fail on a case-sensitive filesystem if the
+  # on-disk file names do not match what the manifest uploads.
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo package --allow-dirty --list
+      - run: cargo package --allow-dirty --no-verify

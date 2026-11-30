@@ -1,0 +1,27 @@
+name: miri
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: miri
+      - name: Run unit tests under Miri
+        # `MIRIFLAGS=-Zmiri-strict-provenance` would be the stronger
+        # setting, but the crate's own invariants are enough for the
+        # current test matrix; the `-Zmiri-stack-size` bump is what
+        # matters for the staging-array tests.
+        env:
+          MIRIFLAGS: -Zmiri-stack-size=16777216
+        run: cargo +nightly miri test --lib
