@@ -5,7 +5,7 @@
 //! This crate grew out of the Rust users forum thread
 //!
 //! > *"Avoid unnecessary copy for recursive `from_fn` evaluation"*
-//! > https://users.rust-lang.org/t/avoid-unecesary-copy-for-recursive-from-fn-evaluation/144029/14
+//! > <https://users.rust-lang.org/t/avoid-unecesary-copy-for-recursive-from-fn-evaluation/144029/14>
 //!
 //! asked by **yolhan83**. The `itertools::iterate` + `collect_array` direction
 //! was explored in-thread by **0xA672** (the author of this crate). The core
