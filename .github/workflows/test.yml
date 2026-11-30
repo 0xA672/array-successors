@@ -21,6 +21,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.63.0
+      # Build-only: `cargo test --lib` pulls in dev-deps (criterion, whose
+      # transitive `clap` requires rustc >= 1.74). The shipped library code
+      # uses no language feature above 1.63 — this gate verifies that.
       - run: cargo check --lib
       - run: cargo build --lib
 
