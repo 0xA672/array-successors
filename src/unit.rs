@@ -6,10 +6,12 @@
 //! in `lib.rs`).
 
 use crate::{
-    array_successors, array_successors_copy, array_successors_with, array_successors_with_copy,
-    array_unfold, array_unfold_copy, try_array_successors, try_array_successors_copy,
-    try_array_successors_with, try_array_successors_with_copy, try_array_unfold,
-    try_array_unfold_copy,
+    array_successors, array_successors_copy, array_successors_static, array_successors_with,
+    array_successors_with_copy, array_successors_with_static, array_unfold, array_unfold_copy,
+    array_unfold_static, try_array_successors, try_array_successors_copy,
+    try_array_successors_static, try_array_successors_with, try_array_successors_with_copy,
+    try_array_successors_with_static, try_array_unfold, try_array_unfold_copy,
+    try_array_unfold_static,
 };
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
@@ -1196,4 +1198,256 @@ fn matches_std_successors_baseline() {
     }
 
     check_n!(0, 1, 2, 3, 4, 8, 17, 64, 255);
+}
+
+/// The general path is pinned against `std::iter::successors` above; the
+/// `_copy` family relays **by value** (`FnMut(T) -> T`) and had no such pin.
+/// One `N` sweep per shipped shape, all compared against the std baseline.
+#[test]
+fn copy_family_matches_std_baselines() {
+    const SEED: u64 = 5;
+    const STEP: u64 = 11;
+
+    macro_rules! check_n {
+        ($($n:literal),* $(,)?) => {$({
+            let successors_baseline: std::vec::Vec<u64> =
+                std::iter::successors(Some(SEED), |p| Some(p.wrapping_add(STEP)))
+                    .take($n)
+                    .collect();
+
+            // array_successors_copy: relay by value.
+            let got = array_successors_copy::<u64, _, $n>(SEED, |p| p.wrapping_add(STEP));
+            assert_eq!(got[..], successors_baseline[..], "successors_copy N = {}", $n);
+
+            // array_successors_with_copy: first element from the seed.
+            let with_baseline: std::vec::Vec<u64> = std::iter::successors(
+                Some(SEED.wrapping_mul(3)),
+                |p| Some(p.wrapping_add(STEP)),
+            )
+            .take($n)
+            .collect();
+            let got: [u64; $n] = array_successors_with_copy(
+                SEED,
+                |s: &u64| s.wrapping_mul(3),
+                |p: u64| p.wrapping_add(STEP),
+            );
+            assert_eq!(got[..], with_baseline[..], "successors_with_copy N = {}", $n);
+
+            // array_unfold_copy: a state machine that also mutates its state.
+            let mut st = SEED;
+            let unfold_baseline: std::vec::Vec<u64> = std::iter::from_fn(|| {
+                let out = st.wrapping_add(STEP);
+                st = out;
+                Some(out)
+            })
+            .take($n)
+            .collect();
+            let got = array_unfold_copy::<u64, _, _, $n>(SEED, |st: &mut u64| {
+                *st = st.wrapping_add(STEP);
+                *st
+            });
+            assert_eq!(got[..], unfold_baseline[..], "unfold_copy N = {}", $n);
+
+            // The fallible `_copy` shapes, in their success case.
+            let got = try_array_successors_copy::<u64, _, $n>(SEED, |p| {
+                Some(p.wrapping_add(STEP))
+            });
+            assert_eq!(
+                got.as_ref().map(|a| &a[..]),
+                Some(&successors_baseline[..]),
+                "try_successors_copy N = {}",
+                $n
+            );
+
+            let got: Option<[u64; $n]> =
+                try_array_successors_with_copy(SEED, |s: &u64| s.wrapping_mul(3), |p: u64| {
+                    Some(p.wrapping_add(STEP))
+                });
+            assert_eq!(
+                got.as_ref().map(|a| &a[..]),
+                Some(&with_baseline[..]),
+                "try_successors_with_copy N = {}",
+                $n
+            );
+
+            let got = try_array_unfold_copy::<u64, _, _, $n>(SEED, |st: &mut u64| {
+                *st = st.wrapping_add(STEP);
+                Some(*st)
+            });
+            assert_eq!(
+                got.as_ref().map(|a| &a[..]),
+                Some(&unfold_baseline[..]),
+                "try_unfold_copy N = {}",
+                $n
+            );
+        })*};
+    }
+
+    check_n!(0, 1, 2, 3, 4, 8, 17, 48);
+}
+
+// ── 4.5: literal-`N` unrolled macros ────────────────────────────────────────
+
+/// The macro family must agree with the generic constructors element for
+/// element, for every shape and across the supported `N` range (each macro
+/// invocation needs a literal, hence the `check_n!` sweep).
+#[test]
+fn static_macros_match_generic_constructors() {
+    const SEED: u64 = 3;
+    const STEP: u64 = 5;
+
+    macro_rules! check_n {
+        ($($n:tt),* $(,)?) => {$({
+            // array_successors_static! vs array_successors.
+            let generic = array_successors::<u64, _, $n>(SEED, |p| p.wrapping_add(STEP));
+            let unrolled: [u64; $n] =
+                array_successors_static!(SEED, |p: &u64| p.wrapping_add(STEP), $n);
+            assert_eq!(unrolled, generic, "successors_static N = {}", $n);
+
+            // array_successors_with_static! vs array_successors_with.
+            let generic = array_successors_with::<u64, u64, _, _, $n>(
+                SEED,
+                |s| s.wrapping_mul(2),
+                |p| p.wrapping_add(STEP),
+            );
+            let unrolled: [u64; $n] = array_successors_with_static!(
+                SEED,
+                |s: &u64| s.wrapping_mul(2),
+                |p: &u64| p.wrapping_add(STEP),
+                $n
+            );
+            assert_eq!(unrolled, generic, "successors_with_static N = {}", $n);
+
+            // array_unfold_static! vs array_unfold.
+            let generic = array_unfold::<u64, u64, _, $n>(SEED, |st| {
+                *st = st.wrapping_add(STEP);
+                *st
+            });
+            let unrolled: [u64; $n] = array_unfold_static!(SEED, |st: &mut u64| {
+                *st = st.wrapping_add(STEP);
+                *st
+            }, $n);
+            assert_eq!(unrolled, generic, "unfold_static N = {}", $n);
+
+            // try_array_successors_static! vs try_array_successors.
+            let generic =
+                try_array_successors::<u64, _, $n>(SEED, |p| Some(p.wrapping_add(STEP)));
+            let unrolled: Option<[u64; $n]> =
+                try_array_successors_static!(SEED, |p: &u64| Some(p.wrapping_add(STEP)), $n);
+            assert_eq!(unrolled, generic, "try_successors_static N = {}", $n);
+
+            // try_array_successors_with_static! vs the generic seed shape.
+            let generic: Option<[u64; $n]> = try_array_successors_with::<u64, u64, _, _, $n>(
+                SEED,
+                |s| s.wrapping_mul(2),
+                |p| Some(p.wrapping_add(STEP)),
+            );
+            let unrolled: Option<[u64; $n]> = try_array_successors_with_static!(
+                SEED,
+                |s: &u64| s.wrapping_mul(2),
+                |p: &u64| Some(p.wrapping_add(STEP)),
+                $n
+            );
+            assert_eq!(unrolled, generic, "try_successors_with_static N = {}", $n);
+
+            // try_array_unfold_static! vs try_array_unfold.
+            let generic: Option<[u64; $n]> = try_array_unfold::<u64, u64, _, $n>(SEED, |st| {
+                *st = st.wrapping_add(STEP);
+                Some(*st)
+            });
+            let unrolled: Option<[u64; $n]> = try_array_unfold_static!(SEED, |st: &mut u64| {
+                *st = st.wrapping_add(STEP);
+                Some(*st)
+            }, $n);
+            assert_eq!(unrolled, generic, "try_unfold_static N = {}", $n);
+        })*};
+    }
+
+    check_n!(1, 2, 3, 4, 8, 17, 32);
+}
+
+/// Early exit, call counts and `N == 0` for the fallible macro shapes: the
+/// macros must honour the same contracts as the functions, including "no call
+/// after the first `None`".
+#[test]
+fn static_macros_fallible_contracts() {
+    // try_array_successors_static!: stops at the first None, no dead calls.
+    let calls = Cell::new(0);
+    let res: Option<[i32; 8]> = try_array_successors_static!(
+        1i32,
+        |p: &i32| {
+            calls.set(calls.get() + 1);
+            if *p >= 3 {
+                None
+            } else {
+                Some(*p + 1)
+            }
+        },
+        8
+    );
+    assert_eq!(res, None);
+    assert_eq!(calls.get(), 3, "no calls after the first None");
+
+    let res: Option<[i32; 4]> = try_array_successors_static!(1i32, |p: &i32| Some(*p + 1), 4);
+    assert_eq!(res, Some([1, 2, 3, 4]));
+
+    // try_array_unfold_static!: same, for the state machine.
+    let calls = Cell::new(0);
+    let res: Option<[i32; 8]> = try_array_unfold_static!(
+        0i32,
+        |acc: &mut i32| {
+            calls.set(calls.get() + 1);
+            *acc += 1;
+            if *acc > 2 {
+                None
+            } else {
+                Some(*acc)
+            }
+        },
+        8
+    );
+    assert_eq!(res, None);
+    assert_eq!(calls.get(), 3, "no calls after the first None");
+
+    // N == 0: no closure call, empty result.
+    let calls = Cell::new(0);
+    let res: Option<[i32; 0]> = try_array_successors_static!(
+        1i32,
+        |_: &i32| {
+            calls.set(calls.get() + 1);
+            None
+        },
+        0
+    );
+    assert_eq!(res, Some([]));
+    assert_eq!(calls.get(), 0);
+}
+
+/// `N == 1` calls `succ` zero times, and a ZST with drop glue survives the
+/// unrolled chain exactly once per element.
+#[test]
+fn static_macros_edge_lengths() {
+    let calls = Cell::new(0);
+    let arr: [i32; 1] = array_successors_static!(
+        7i32,
+        |p: &i32| {
+            calls.set(calls.get() + 1);
+            *p
+        },
+        1
+    );
+    assert_eq!(arr, [7]);
+    assert_eq!(calls.get(), 0, "N == 1 never calls succ");
+
+    let live = Rc::new(Cell::new(0));
+    {
+        let arr: [DropCounted; 4] = array_successors_static!(
+            DropCounted::new(0, &live),
+            |p: &DropCounted| { DropCounted::new(p.value + 1, &live) },
+            4
+        );
+        assert_eq!(live.get(), 4);
+        assert_eq!(arr[3].value, 3);
+    }
+    assert_eq!(live.get(), 0, "each element dropped exactly once");
 }

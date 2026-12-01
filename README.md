@@ -142,6 +142,38 @@ assert_eq!(arr, [vec![1], vec![1, 1], vec![1, 1, 2]]);
 All twelve return `[]` / `Some([])` for `N == 0` without calling any closure
 (`first` in the `_with` variants is also not called for `N == 0`).
 
+### Literal-`N` macros (unrolled)
+
+When `N` is a literal you can ask the crate to unroll the relay at expansion
+time instead of staging through `[Option<T>; N]`. The macro emits the explicit
+chain `let v0 = first; let v1 = succ(&v0); … [v0, v1, …]`:
+
+| Macro | Shape |
+|---|---|
+| `array_successors_static!(first, succ, N)` | the base recurrence |
+| `array_successors_with_static!(seed, first, succ, N)` | seed-derived first item |
+| `array_unfold_static!(state, f, N)` | state machine |
+| `try_array_successors_static!(first, succ, N)` | fallible, early exit |
+| `try_array_successors_with_static!(seed, first, succ, N)` | seed + fallible |
+| `try_array_unfold_static!(state, f, N)` | state machine + fallible |
+
+`N` must be an integer literal in `0..=32`; anything else is a compile error
+pointing at the generic constructor. For literal `N` the chain is
+Pareto-better than every function on all three axes:
+
+| | general | `_copy` | static macro |
+|---|---|---|---|
+| stack peak, non-`Copy` non-niche `T` | 2–3× staging | n/a | **~1×** (locals) |
+| stack peak, `T: Copy` | 1× (niche) / 2–3× | 1× | **~1×** |
+| `Option` discriminant checks | `2N - 1` | 0 | **0** |
+| stores with an opaque relay | ~`3N` | `2N - 1` | **`N`** |
+
+Two behavioural notes. For `N == 0` the macro evaluates **no argument** (the
+function form receives and drops `first` / `seed`). And on a panic the
+produced elements drop **newest-first** — the chain is a nest of locals, not a
+scratch array, so drop *order* differs from the function form; the crate's
+promise is drop *count*, which is still exactly one per element.
+
 ## How it works
 
 Every *general* constructor is built on the same pattern — a `[Option<T>; N]`
@@ -161,21 +193,27 @@ where
 {
     let mut staged: [Option<T>; N] = core::array::from_fn(|_| None);
     if N > 0 {
-        staged[0] = Some(first);
+        // Relay through a scalar: each slot is written once, never read back,
+        // so a step costs no discriminant load.
+        let mut cur = first;
         for k in 1..N {
-            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap()));
+            let next = succ(&cur);
+            staged[k - 1] = Some(cur);
+            cur = next;
         }
+        staged[N - 1] = Some(cur);
     }
     core::array::from_fn(|k| match staged[k].take() {
         Some(value) => value,
-        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+        None => unfilled_slot(k), // #[cold] #[inline(never)] panic helper
     })
 }
 ```
 
-The `Option` slot is what makes the relay safe: each element borrows the
-previous slot (NLL — the borrow ends before the write to the next slot).
-There is no dependence on `from_fn`'s index order.
+The `Option` slot is what makes the staging safe: each element is moved into
+its slot exactly once and never read back out, so the relay is a plain SSA
+chain for register-sized `T`. There is no dependence on `from_fn`'s index
+order.
 
 ### The `try_*` family (`try_array_successors`, `try_array_successors_with`, `try_array_unfold`)
 
@@ -193,7 +231,7 @@ where
     }
     Some(core::array::from_fn(|k| match staged[k].take() {
         Some(value) => value,
-        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+        None => unfilled_slot(k),
     }))
 }
 ```
@@ -201,10 +239,10 @@ where
 ### Stack usage
 
 The general constructors hold one `Option<T>` per element in the scratch
-array. Peak stack during the final `take`/transpose depends on LLVM's
-layout-dependent in-place folding:
+array. Peak *scratch* stack during the final `take`/transpose depends on
+LLVM's layout-dependent in-place folding:
 
-| `T` | `N = 4096` (general) | `N = 4096` (`_copy`) |
+| `T` | `N = 4096` scratch (general) | `N = 4096` (`_copy`) |
 |---|---|---|
 | `u64` (8 B, non-niche) | 64–96 KiB (2–3×) | **32 KiB (1×)** |
 | `String` / `Vec<_>` (24 B, niche) | 96 KiB (1×, folded) | n/a (`String` is not `Copy`) |
@@ -213,12 +251,17 @@ layout-dependent in-place folding:
 *Element sizes are `size_of::<T>()` (8 B for `u64`, 24 B for `String`/`Vec`);
 the `N = 4096` column is `size_of::<T>() * 4096`.*
 
-*For non-niche `T` the general path is 2–3× the result size; the
-`T: Copy`-specialized `_copy` family (`array_successors_copy`,
-`array_unfold_copy`, `try_*_copy`) is **unconditionally 1×**. The authoritative
-per-target measurement is the generated assembly (`cargo asm`); the 3×
-bound plus 64 B of frame slack for `u64` at `N = 64` is additionally
-enforced by `tests/frame_size.rs` in release CI.*
+*For non-niche `T` the general path's scratch array is 2–3× the result size;
+the `T: Copy`-specialized `_copy` family (`array_successors_copy`,
+`array_unfold_copy`, `try_*_copy`) is **unconditionally 1×**. Two accounting
+caveats: (a) the table counts the scratch array only — the returned `[T; N]`
+also occupies 1× in the caller's frame (`sret` buffer), so the transient
+total for a non-niche `T` can be up to **4×** (`2–3×` staging + `1×` result),
+not `2–3×`; (b) `tests/frame_size.rs` measures the constructor's own frame
+(staging), deliberately *excluding* that caller-resident `sret` buffer, so its
+`3 * N * 8 + 64` bound guards staging growth — do not "fix" it to `4 * N * 8`
+believing it counts the result. The authoritative per-target measurement is
+the generated assembly (`cargo asm`).*
 
 ### What was deliberately not done (and why)
 
@@ -240,14 +283,17 @@ enforced by `tests/frame_size.rs` in release CI.*
   specialisation saves nothing" was empirically wrong for **non-niche**
   `T`, where the 2–3× stack layout (not the per-step discriminant
   branch) is the dominant cost; the `_copy` family is the fix.
-* **Macro-unrolled constructors for literal `N`**: a `macro_rules!` recursion
-  could emit the explicit chain `let a0 = first; let a1 = succ(&a0); …`, giving
-  deterministic stack bounds (≈2× for non-`Copy`, true 1× for `Copy` with a
-  by-value relay) and no `Option` relay. It is not shipped: it bifurcates the
-  API, only works for literal `N`, needs a compile-time recursion cap, and
-  duplicates all twelve constructors plus their doctests. The generic
-  constructors remain the single implementation; this is future work for
-  call sites that need a hard stack bound.
+* **Macro-unrolled constructors for literal `N`**: *shipped* as the
+  `*_static!` family above (see "Literal-`N` macros"). The earlier estimate
+  that the chain would cost "≈2× for non-`Copy`" was wrong: the locals are
+  stack-coloured as the aggregate literal moves each one into the caller's
+  `sret` buffer, so the chain is ~1× even for non-`Copy` payloads and
+  Pareto-dominates the generic constructors on stack, checks and stores. The
+  costs that remain are the ones that kept it an add-on rather than the
+  default: a literal `N`, a cap of 32 (the decrement table and the fixed
+  binding list are hand-written), one macro per shape, and newest-first drop
+  order on panic. The generic constructors remain the single default
+  implementation for dynamic `N`.
 * **`const fn` / compile-time table generation**: blocked on three fronts —
   `core::array::from_fn` is `const`-unstable (`const_array`, rustc#147606),
   `FnMut` calls in `const` context are unstable, and safe partial

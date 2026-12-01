@@ -9,11 +9,13 @@ permissions:
   contents: read
 
 jobs:
-  # MSRV: build-only. `cargo test --lib` would pull in dev-deps (criterion,
-  # whose transitive `clap` requires rustc >= 1.74), so the MSRV gate is
-  # build-only. The shipped library code is genuinely 1.63-clean (no
-  # language feature above 1.63 is used: `const N: usize` generics,
-  # `core::array::from_fn` (1.63), `Option::take` (1.0), NLL borrows).
+  # MSRV: build *and test*. criterion is an optional dev-dependency behind the
+  # `bench` feature, so `cargo test --lib` / `cargo test --doc` do not pull in
+  # criterion's transitive `clap` (which needs rustc >= 1.74) and the shipped
+  # suite — drop/panic/identity contracts, `n_zero_calls_no_closure`, baseline
+  # parity — actually runs on 1.63. The shipped library code is genuinely
+  # 1.63-clean (no language feature above 1.63 is used: `const N: usize`
+  # generics, `core::array::from_fn` (1.63), `Option::take` (1.0), NLL borrows).
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -21,10 +23,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.63.0
-      # Build-only: `cargo test --lib` pulls in dev-deps (criterion, whose
-      # transitive `clap` requires rustc >= 1.74). The shipped library code
-      # uses no language feature above 1.63 — this gate verifies that.
       - run: cargo check --lib
+      - run: cargo test --lib
+      # Doctests are the executable spec for the `_with` seed shapes and
+      # every public example; they must be 1.63-clean too.
+      - run: cargo test --doc
 
   no-std:
     runs-on: ubuntu-latest
@@ -40,9 +43,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --lib
+      # The frame-size guard proves release codegen matters for this crate's
+      # assumptions; release-mode unit tests are the cheap complement (catches
+      # opt-level-dependent drop/miscompile surprises).
+      - run: cargo test --release --lib
       # Doctests are the executable spec for the `_with` seed shapes and
       # every public example; `cargo test` (default) does not run them.
       - run: cargo test --doc
+      # The bench target is behind `required-features = ["bench"]`, so it is
+      # skipped by the default `--all-targets`; compile it explicitly so a
+      # bench-only breakage cannot hide.
+      - run: cargo check --benches --features bench
       # Frame-size regression guard (x86_64 only; `#[ignore]`d by default).
       # Must be `--release`: the RSP probe only sees the staging bytes when
       # `array_successors` inlines into the probe, and a debug build's
@@ -56,9 +67,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           components: clippy
-      # `--all-targets` so tests/benches are linted too (catches the
-      # A2/A3 class of "file exists but is never compiled" errors).
-      - run: cargo clippy --all-targets -- -D warnings
+      # `--features bench` so the feature-gated bench target is linted too;
+      # `--all-targets` alone would skip it.
+      - run: cargo clippy --all-targets --features bench -- -D warnings
       # All twelve constructors already have `# Panics` sections, so this is a
       # hard gate rather than a soft warning.
       - run: cargo clippy --lib -- -D clippy::missing_panics_doc

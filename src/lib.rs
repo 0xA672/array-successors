@@ -49,12 +49,13 @@
 //!
 //! # The core idea
 //!
-//! Threading the previous element through a plain `Option<T>` slot is what
-//! lets each element depend on the previous one without `clone` or an
-//! intermediate allocation. Each step borrows the previous slot
-//! (`staged[k - 1].as_ref()`); with NLL that borrow ends before the write to
-//! `staged[k]`, so no `Option::take` is needed. The general constructors
-//! implement this on a sequential, index-order-independent scratch loop:
+//! Threading the previous element through a plain `Option<T>` scratch slot is
+//! what lets each element depend on the previous one without `clone` or an
+//! intermediate allocation. The relay itself stays in a scalar local: each step
+//! writes the finished element into its slot exactly once and never reads a
+//! slot back, so no discriminant is loaded on the hot path. The general
+//! constructors implement this on a sequential, index-order-independent scratch
+//! loop:
 //!
 //! * The infallible pair ([`array_successors`], [`array_successors_with`])
 //!   fills a `[Option<T>; N]` slot by slot — the `Option` discriminant is
@@ -68,6 +69,24 @@
 //!   unconditionally 1× stack.
 //!
 //! No raw pointers, no `MaybeUninit`, and no `unsafe` anywhere.
+//!
+//! # Literal-`N` macros
+//!
+//! Every constructor above has a `*_static!` counterpart that takes `N` as an
+//! integer literal in `0..=32` and **unrolls** the relay at expansion time —
+//! [`array_successors_static!`](macro@array_successors_static),
+//! [`array_successors_with_static!`](macro@array_successors_with_static),
+//! [`array_unfold_static!`](macro@array_unfold_static),
+//! [`try_array_successors_static!`](macro@try_array_successors_static),
+//! [`try_array_successors_with_static!`](macro@try_array_successors_with_static),
+//! and [`try_array_unfold_static!`](macro@try_array_unfold_static). The
+//! explicit `let` chain needs no staging array, tests no `Option`
+//! discriminant, and stores each element once, so it is roughly **1× stack
+//! even for non-`Copy` payloads** and Pareto-dominates the generic
+//! constructors for a literal `N`. The trade-offs: a literal `N` (with a cap
+//! of 32), no argument evaluation for `N == 0`, and **newest-first** drop order
+//! on panic (the crate guarantees drop *count*, not order). The generic
+//! constructors remain the default for dynamic `N`.
 //!
 //! Note the deliberate cost: the general scratch array is 2–3× the result
 //! size for non-niche `T` (1× for niche `T`), and the authoritative
@@ -144,6 +163,25 @@
 #[cfg(test)]
 extern crate std;
 
+// Literal-`N` macro-unrolled constructors (`array_successors_static!` and
+// siblings). The macros are `#[macro_export]`, so they land at the crate root;
+// the module exists to keep their machinery out of this file.
+mod macros;
+
+/// Reports an unfilled staging slot at transpose time.
+///
+/// `#[cold] #[inline(never)]` keeps the panic formatting machinery out of the
+/// constructors' hot paths; the helper is only reachable if the "every slot is
+/// filled before the transpose" invariant is broken. `#[track_caller]` makes
+/// the panic point at the caller of the constructor, matching the
+/// `#[track_caller]` on every public constructor.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn unfilled_slot(k: usize) -> ! {
+    panic!("array-successors: unfilled slot {k} at unwrap time")
+}
+
 /// Build a `[T; N]` where the first element is `first` and each subsequent
 /// element is produced by applying `succ` to the previous element.
 ///
@@ -174,6 +212,12 @@ extern crate std;
 ///
 /// The authoritative measurement for a specific `T` / `N` / target is the
 /// generated assembly (`cargo asm`); the exact bound is LLVM layout-dependent.
+///
+/// These figures count the constructor's own **scratch** frame only. The
+/// returned `[T; N]` additionally occupies `1×` in the caller's frame (the
+/// `sret` buffer the constructor writes into), so a non-niche `T` sees a
+/// transient total of up to `4×` (`2–3×` staging plus `1×` result) while the
+/// value is being produced. `_copy` remains `1×` scratch, i.e. `2×` total.
 ///
 /// # Panics
 ///
@@ -212,14 +256,16 @@ where
 {
     let mut staged: [Option<T>; N] = core::array::from_fn(|_| None);
     if N > 0 {
-        staged[0] = Some(first);
+        // Relay through a scalar: each slot is written exactly once and never
+        // read back, so the step costs no discriminant load/branch. The relay
+        // is a plain SSA chain for register-sized `T`.
+        let mut cur = first;
         for k in 1..N {
-            // `staged[k - 1]` holds the previous value; the borrow ends
-            // before the write to `staged[k]` (NLL).
-            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap_or_else(|| {
-                panic!("array-successors: unfilled slot {} at relay time", k - 1)
-            })));
+            let next = succ(&cur);
+            staged[k - 1] = Some(cur);
+            cur = next;
         }
+        staged[N - 1] = Some(cur);
     }
     // `unwrap_staged` carries the slot index into its panic message, so a
     // future refactor that breaks the "every slot is Some" invariant produces
@@ -230,7 +276,7 @@ where
     // before this runs, so call order cannot change which value lands where.
     core::array::from_fn(|k| match staged[k].take() {
         Some(value) => value,
-        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+        None => unfilled_slot(k),
     })
 }
 
@@ -288,19 +334,21 @@ where
 {
     let mut staged: [Option<T>; N] = core::array::from_fn(|_| None);
     if N > 0 {
-        staged[0] = Some(first(&seed));
+        // Relay through a scalar; see `array_successors`.
+        let mut cur = first(&seed);
         for k in 1..N {
-            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap_or_else(|| {
-                panic!("array-successors: unfilled slot {} at relay time", k - 1)
-            })));
+            let next = succ(&cur);
+            staged[k - 1] = Some(cur);
+            cur = next;
         }
+        staged[N - 1] = Some(cur);
     }
     // `take` moves each filled slot out in place; `from_fn` builds the result
     // index-for-index. The transpose is order-independent because every slot
     // is filled before it starts, and the panic names the offending slot.
     core::array::from_fn(|k| match staged[k].take() {
         Some(value) => value,
-        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+        None => unfilled_slot(k),
     })
 }
 
@@ -354,18 +402,22 @@ where
 {
     let mut staged: [Option<T>; N] = core::array::from_fn(|_| None);
     if N > 0 {
-        staged[0] = Some(first);
+        // Relay through a scalar; see `array_successors`. On the first `None`
+        // the staged elements and `cur` are dropped by ordinary local drops:
+        // each already-produced element exactly once.
+        let mut cur = first;
         for k in 1..N {
-            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap_or_else(|| {
-                panic!("array-successors: unfilled slot {} at relay time", k - 1)
-            }))?);
+            let next = succ(&cur)?;
+            staged[k - 1] = Some(cur);
+            cur = next;
         }
+        staged[N - 1] = Some(cur);
     }
     // `take` moves each filled slot out in place; `from_fn` builds the result
     // index-for-index (see `array_successors`).
     Some(core::array::from_fn(|k| match staged[k].take() {
         Some(value) => value,
-        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+        None => unfilled_slot(k),
     }))
 }
 
@@ -426,7 +478,7 @@ where
     // is filled before it starts, and the panic names the offending slot.
     core::array::from_fn(|k| match staged[k].take() {
         Some(value) => value,
-        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+        None => unfilled_slot(k),
     })
 }
 
@@ -485,7 +537,7 @@ where
     // index-for-index (see `array_successors`).
     Some(core::array::from_fn(|k| match staged[k].take() {
         Some(value) => value,
-        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+        None => unfilled_slot(k),
     }))
 }
 
@@ -538,18 +590,20 @@ where
     // For N == 0 the loop below runs zero times; `first` is never called,
     // which is the documented behaviour.
     if N > 0 {
-        staged[0] = Some(first(&seed));
+        // Relay through a scalar; see `array_successors`.
+        let mut cur = first(&seed);
         for k in 1..N {
-            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap_or_else(|| {
-                panic!("array-successors: unfilled slot {} at relay time", k - 1)
-            }))?);
+            let next = succ(&cur)?;
+            staged[k - 1] = Some(cur);
+            cur = next;
         }
+        staged[N - 1] = Some(cur);
     }
     // `take` moves each filled slot out in place; `from_fn` builds the result
     // index-for-index (see `array_successors`).
     Some(core::array::from_fn(|k| match staged[k].take() {
         Some(value) => value,
-        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+        None => unfilled_slot(k),
     }))
 }
 

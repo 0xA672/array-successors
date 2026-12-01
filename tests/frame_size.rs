@@ -13,6 +13,15 @@
 //! The authoritative per-target measurement is `cargo asm`; this test is a
 //! coarse, regression-oriented guard.
 //!
+//! # Scope: staging only, not the result buffer
+//!
+//! This guard measures the constructor's own frame, i.e. the `[Option<T>; N]`
+//! staging. It deliberately **excludes** the caller-resident `sret` buffer for
+//! the returned `[T; N]`: that buffer lives in `probe()`'s frame, above the
+//! RSP read point, so it never appears in `delta`. The bound is therefore
+//! "staging growth", not absolute peak total (staging plus `1×` result). Do
+//! not raise it to `4 * N * 8 + 64` believing that counts the result.
+//!
 //! # Why the RSP read must straddle the callee's prologue
 //!
 //! Reading RSP in `probe()` immediately before and after the call does not
@@ -88,9 +97,10 @@ mod x86_64 {
              expected more than {floor} — the call was outlined or this is a \
              debug build — run with --release"
         );
-        // Allow up to 3 * N * 8 bytes: the worst-case 3x non-niche bound the
-        // docs promise, plus the return address and alignment slack. A real
-        // regression to 4x would exceed this.
+        // Allow up to 3 * N * 8 bytes: the worst-case 3x non-niche *staging*
+        // bound the docs promise, plus the return address and alignment slack.
+        // The caller-resident sret result buffer is not in `delta` (see the
+        // module docs), so this is not a 4x total bound.
         let limit = (3 * N * 8 + 64) as u64;
         assert!(
             delta <= limit,

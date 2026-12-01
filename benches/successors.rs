@@ -6,7 +6,8 @@
 
 use array_successors::{
     array_successors, array_successors_copy, array_unfold, array_unfold_copy, try_array_successors,
-    try_array_successors_copy, try_array_unfold, try_array_unfold_copy,
+    try_array_successors_copy, try_array_successors_with, try_array_successors_with_copy,
+    try_array_unfold, try_array_unfold_copy,
 };
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use std::cell::Cell;
@@ -18,6 +19,15 @@ use std::cell::Cell;
 #[inline(never)]
 fn opaque_inc(x: u64) -> u64 {
     x.wrapping_add(1)
+}
+
+/// Opaque state-machine step for `array_unfold_copy`: keeps the `N` store count
+/// from being optimised into a closed form, so `2N - 1` (vs the `N` a fully
+/// unrolled literal-`N` chain reaches) stays measurable.
+#[inline(never)]
+fn opaque_unfold_inc(acc: &mut u64) -> u64 {
+    *acc = acc.wrapping_add(1);
+    *acc
 }
 
 macro_rules! bench_successors_for_n {
@@ -165,6 +175,59 @@ fn bench_try(c: &mut Criterion) {
         })
     });
 
+    group.bench_function("try_successors_with/success/16", |b| {
+        b.iter(|| {
+            let arr: Option<[u64; 16]> =
+                try_array_successors_with(1u64, |s| s.wrapping_mul(2), |p| Some(p.wrapping_add(1)));
+            black_box(arr)
+        })
+    });
+
+    group.bench_function("try_successors_with/early_exit/16", |b| {
+        b.iter(|| {
+            let arr: Option<[u64; 16]> = try_array_successors_with(
+                1u64,
+                |s| s.wrapping_mul(2),
+                |p| {
+                    if *p >= 8 {
+                        None
+                    } else {
+                        Some(p.wrapping_add(1))
+                    }
+                },
+            );
+            black_box(arr)
+        })
+    });
+
+    group.bench_function("try_successors_with_copy/success/16", |b| {
+        b.iter(|| {
+            let arr: Option<[u64; 16]> = try_array_successors_with_copy(
+                1u64,
+                |s: &u64| s.wrapping_mul(2),
+                |p: u64| Some(p.wrapping_add(1)),
+            );
+            black_box(arr)
+        })
+    });
+
+    group.bench_function("try_successors_with_copy/early_exit/16", |b| {
+        b.iter(|| {
+            let arr: Option<[u64; 16]> = try_array_successors_with_copy(
+                1u64,
+                |s: &u64| s.wrapping_mul(2),
+                |p: u64| {
+                    if p >= 8 {
+                        None
+                    } else {
+                        Some(p.wrapping_add(1))
+                    }
+                },
+            );
+            black_box(arr)
+        })
+    });
+
     group.bench_function("try_unfold/success/16", |b| {
         b.iter(|| {
             let arr = try_array_unfold::<u64, u64, _, 16>(0u64, |acc| {
@@ -237,6 +300,16 @@ fn bench_array_unfold(c: &mut Criterion) {
                 *acc += 1;
                 *acc
             });
+            black_box(arr)
+        })
+    });
+
+    // Pessimistic counterpart: an opaque `f` defeats the closed form, so the
+    // `2N - 1` store count (`[seed; N]` bulk fill plus N-1 overwrites) is
+    // visible. A future codegen regression to worse than `2N - 1` shows here.
+    group.bench_function("array_unfold_copy::<u64, 16>/opaque_f", |b| {
+        b.iter(|| {
+            let arr = array_unfold_copy::<u64, u64, _, 16>(0u64, opaque_unfold_inc);
             black_box(arr)
         })
     });

@@ -21,14 +21,30 @@ exclude = ["/target", "/.atomcode", "*.swp", ".DS_Store"]
 
 # Benchmarks only; not required for the library or tests.
 # criterion 0.5 with default-features = false drops rayon/plotters so the
-# dev-dependency tree stays MSRV-reasonable.
-[dev-dependencies.criterion]
+# tree stays MSRV-reasonable.
+#
+# This is deliberately an *optional normal dependency*, not a dev-dependency:
+# Cargo forbids `optional` on dev-dependencies, and a plain dev-dependency is
+# built for every test unit — including `cargo test --lib`, whose only dev
+# dependency is this one. criterion's transitive `clap` needs rustc >= 1.74,
+# which would make the MSRV gate unable to run the shipped test suite. Behind
+# the `bench` feature it is only built by `cargo bench --features bench` (and
+# `cargo check --benches --features bench`); `cargo test --lib` /
+# `cargo test --doc` never see it, so they run on 1.63.
+[dependencies.criterion]
 version = "0.5"
 default-features = false
+optional = true
+
+[features]
+bench = ["dep:criterion"]
 
 [[bench]]
 name = "successors"
 harness = false
+required-features = ["bench"]
 
 [package.metadata.docs.rs]
-all-features = true
+# The only feature is `bench`, which exists to pull in criterion for
+# `cargo bench`; docs never need it. (`all-features = true` would compile it.)
+features = []
