@@ -37,14 +37,15 @@ You want a `[T; N]` where each element is computed from the previous one
 [`std::iter::successors`] for the *iterator* case, but **nothing that lands
 directly in a fixed-size array**:
 
-| Approach | generator calls | heap alloc | `Clone` needed | `unsafe` | panic-clean |
-|---|---|---|---|---|---|
-| `successors(..).take(N).collect::<Vec<_>>().try_into()` | N | ✅ intermediate `Vec` | no | no | ✅ (via `Vec` drop) |
-| `itertools::iterate(seed, f).skip(1).take(N)…` | N | ✅ | no | no | ✅ |
-| manual `Vec` + loop + `try_into` | N | ✅ | no | no | ✅ |
-| hand-rolled `MaybeUninit` | N | no | no | ✅ | depends on drop glue |
-| **this crate (general)** | **N−1 / N** | **none** | **no** | **no** | **✅ unconditional** |
-| **this crate (`T: Copy`)** | **N−1 / N** | **none** | **no** | **no** | **✅ 1× stack** |
+| Approach | generator calls | heap alloc | `Clone` needed | `unsafe` | order-independent | panic-clean |
+|---|---|---|---|---|---|---|
+| `successors(..).take(N).collect::<Vec<_>>().try_into()` | N | ✅ intermediate `Vec` | no | no | ✅ | ✅ (via `Vec` drop) |
+| `itertools::iterate(seed, f).skip(1).take(N)…` | N | ✅ | no | no | ✅ | ✅ |
+| manual `Vec` + loop + `try_into` | N | ✅ | no | no | ✅ | ✅ |
+| hand-rolled `MaybeUninit` | N | no | no | ✅ | depends on loop | depends on drop glue |
+| `core::array::from_fn` + `Cell` relay | N | no | no | no | ❌ relies on index order | ⚠️ version-dependent (std `Guard`) |
+| **this crate (general)** | **N−1 / N** | **none** | **no** | **no** | **✅** | **✅ unconditional** |
+| **this crate (`T: Copy`)** | **N−1 / N** | **none** | **no** | **no** | **✅** | **✅ (1× stack)** |
 
 *`generator calls` counts the user's function invocations needed to produce N
 items: one seed step plus N−1 recurrence steps. `array_successors` takes the
@@ -54,23 +55,34 @@ times. `itertools::iterate(seed, f).skip(1).take(N)` is N calls for the
 seed-derived shape — the genuine differential is **zero heap allocation** and
 no `Vec::try_into` round-trip, not fewer calls.*
 
+*`order-independent` means the result does not depend on the order in which
+`core::array::from_fn` evaluates its closure's indices. The `Cell` baseline
+does: it only produces the right array if `from_fn` visits `0..N` in order.
+Its panic behaviour is also inherited from `from_fn`'s internal partial-
+initialisation guard, which has changed across rustc versions; this crate's
+scratch-array drop is unconditional.*
+
 ## Installation
 
 ```toml
 [dependencies]
-array-successors = "0.1"
+array-successors = "0.2"
 ```
 
 ## Usage
 
 ```rust
 use array_successors::{
-    array_successors, array_successors_with, try_array_successors,
+    array_successors, array_successors_copy, array_successors_with, try_array_successors,
     array_unfold, try_array_unfold,
 };
 
 // 1) Each element from the previous one — the core operation.
 let powers = array_successors::<i32, _, 5>(1, |p| p * 2);
+assert_eq!(powers, [1, 2, 4, 8, 16]);
+
+// 1b) `T: Copy`: same shape, but `succ` receives `T` by value, not `&T`.
+let powers = array_successors_copy::<u64, _, 5>(1, |p| p * 2);
 assert_eq!(powers, [1, 2, 4, 8, 16]);
 
 // 2) First item from a seed, then recur — matches `res[0] = foo(&y)`.
@@ -120,11 +132,11 @@ assert_eq!(arr, [vec![1], vec![1, 1], vec![1, 1, 2]]);
 | `try_array_successors_with` | `(seed: S, FnOnce(&S) -> T, FnMut(&T) -> Option<T>) -> Option<[T; N]>` | seed-derived first item *and* fallible recurrence |
 | `array_unfold` | `(state: S, FnMut(&mut S) -> T) -> [T; N]` | carry arbitrary state, most general form |
 | `try_array_unfold` | `(state: S, FnMut(&mut S) -> Option<T>) -> Option<[T; N]>` | fallible state machine |
-| `array_successors_copy` | `T: Copy` + same shape as `array_successors` | **1× stack** when `T: Copy` (primitives, small structs) |
-| `array_successors_with_copy` | `T: Copy` + seed shape | **1× stack** seed-first |
+| `array_successors_copy` | `T: Copy` + `(first: T, FnMut(T) -> T) -> [T; N]` | **1× stack**; by-value relay (`2N - 1` stores with opaque `succ`) |
+| `array_successors_with_copy` | `T: Copy` + `(seed: S, FnOnce(&S) -> T, FnMut(T) -> T) -> [T; N]` | **1× stack** seed-first |
 | `array_unfold_copy` | `T: Copy` + state shape | **1× stack** state machine |
-| `try_array_successors_copy` | `T: Copy` + fallible | **1× stack** early exit |
-| `try_array_successors_with_copy` | `T: Copy` + seed + fallible | **1× stack** seed + early exit |
+| `try_array_successors_copy` | `T: Copy` + `(first: T, FnMut(T) -> Option<T>) -> Option<[T; N]>` | **1× stack** early exit |
+| `try_array_successors_with_copy` | `T: Copy` + `(seed: S, FnOnce(&S) -> T, FnMut(T) -> Option<T>) -> Option<[T; N]>` | **1× stack** seed + early exit |
 | `try_array_unfold_copy` | `T: Copy` + state + fallible | **1× stack** state + early exit |
 
 All twelve return `[]` / `Some([])` for `N == 0` without calling any closure
@@ -137,7 +149,8 @@ scratch array, filled sequentially, unwrapped into the result. This is what
 makes them **order-independent** and **panic-clean unconditionally**
 (already-produced elements are dropped exactly once via the scratch array's
 ordinary local drop — no toolchain version dependency). The `T: Copy`
-`_copy` family needs no staging at all: it fills `[value; N]` directly.
+`_copy` family needs no staging at all: it fills `[value; N]` directly and
+relays the previous value **by value**, not by borrowing `arr[k - 1]`.
 
 ### The infallible pair (`array_successors`, `array_successors_with`)
 
@@ -153,7 +166,10 @@ where
             staged[k] = Some(succ(staged[k - 1].as_ref().unwrap()));
         }
     }
-    staged.map(Option::unwrap)
+    core::array::from_fn(|k| match staged[k].take() {
+        Some(value) => value,
+        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+    })
 }
 ```
 
@@ -175,14 +191,17 @@ where
     for slot in &mut staged {
         *slot = Some(f(&mut state)?);
     }
-    Some(staged.map(Option::unwrap))
+    Some(core::array::from_fn(|k| match staged[k].take() {
+        Some(value) => value,
+        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+    }))
 }
 ```
 
 ### Stack usage
 
 The general constructors hold one `Option<T>` per element in the scratch
-array. Peak stack during the final `map(Option::unwrap)` depends on LLVM's
+array. Peak stack during the final `take`/transpose depends on LLVM's
 layout-dependent in-place folding:
 
 | `T` | `N = 4096` (general) | `N = 4096` (`_copy`) |
@@ -197,7 +216,9 @@ the `N = 4096` column is `size_of::<T>() * 4096`.*
 *For non-niche `T` the general path is 2–3× the result size; the
 `T: Copy`-specialized `_copy` family (`array_successors_copy`,
 `array_unfold_copy`, `try_*_copy`) is **unconditionally 1×**. The authoritative
-per-target measurement is the generated assembly (`cargo asm`).*
+per-target measurement is the generated assembly (`cargo asm`); the 3×
+bound plus 64 B of frame slack for `u64` at `N = 64` is additionally
+enforced by `tests/frame_size.rs` in release CI.*
 
 ### What was deliberately not done (and why)
 
@@ -219,6 +240,14 @@ per-target measurement is the generated assembly (`cargo asm`).*
   specialisation saves nothing" was empirically wrong for **non-niche**
   `T`, where the 2–3× stack layout (not the per-step discriminant
   branch) is the dominant cost; the `_copy` family is the fix.
+* **Macro-unrolled constructors for literal `N`**: a `macro_rules!` recursion
+  could emit the explicit chain `let a0 = first; let a1 = succ(&a0); …`, giving
+  deterministic stack bounds (≈2× for non-`Copy`, true 1× for `Copy` with a
+  by-value relay) and no `Option` relay. It is not shipped: it bifurcates the
+  API, only works for literal `N`, needs a compile-time recursion cap, and
+  duplicates all twelve constructors plus their doctests. The generic
+  constructors remain the single implementation; this is future work for
+  call sites that need a hard stack bound.
 * **`const fn` / compile-time table generation**: blocked on three fronts —
   `core::array::from_fn` is `const`-unstable (`const_array`, rustc#147606),
   `FnMut` calls in `const` context are unstable, and safe partial
@@ -230,16 +259,23 @@ per-target measurement is the generated assembly (`cargo asm`).*
   without `T: Copy` (the `_copy` family) or `unsafe` (the `MaybeUninit`
   design above). The general path is at the safe-Rust floor. Recorded
   as a known limit; do not pursue.
-* **Beating the `2N - 1` store floor of the `_copy` family**: `_copy`
-  performs `N` stores for `[value; N]` plus `N - 1` relay overwrites. The
-  pre-stores for slots `>= 1` are dead, but LLVM cannot prove it across
-  the opaque `succ(&arr[k - 1])` call (the callee may read `arr[k]`); with
-  inlined closures it folds them away and lands at ≈`N` stores. Every
-  alternative loses: a `MaybeUninit` init needs `unsafe`, an
-  `FnMut(&mut S, &mut T)`-out API still pays the `N` init stores, and an
+* **Pushing the `_copy` store count below `2N - 1`**: every result slot must
+  be stored once, but `[first; N]` is a bulk fill, so the relay loop then
+  overwrites `N - 1` of those slots. With an opaque successor this is
+  measured as `2N - 1` stores — for both the old `&arr[k - 1]` relay and the
+  current by-value relay, and for `array_unfold_copy` /
+  `try_array_unfold_copy` too (where `f` only receives `&mut state`, never
+  `arr`). The by-value relay removes the pointer escape and the per-step
+  reference, but LLVM does not split the bulk fill to delete the dead
+  pre-stores. A safe generic route to `N` stores is not currently available;
+  the alternatives lose: a `MaybeUninit` init needs `unsafe`, an
+  `FnMut(&mut S, &mut T)`-out API still pays the init stores, and an
   in-place `[Option<T>; N]` → `[T; N]` transpose needs `ptr::copy`
-  (overlapping moves). `2N - 1` stores (≈`N` once `succ` is inlined) is
-  the safe-Rust optimum, not an oversight.
+  (overlapping moves). `2N - 1` is the safe-Rust floor for generic `N`, not
+  an oversight; the constructive proof is `cargo asm` on an opaque `succ`.
+  Reaching `N` deterministically needs the macro-unrolled literal-`N` route
+  listed above (future work). When `succ` inlines, LLVM typically removes
+  the dead pre-stores and the array costs `N` stores.
 * **Index-aware `FnMut(usize, &T)` variants or a `collect_array` sugar
   trait**: API surface without a use case. The twelve constructors form
   the complete lattice {infallible, fallible} × {relay, seed-first,

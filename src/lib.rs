@@ -158,7 +158,7 @@ extern crate std;
 ///
 /// # Stack usage
 ///
-/// Peak stack usage during the final `map(Option::unwrap)`:
+/// Peak stack usage during the final `take`/transpose:
 ///
 /// * **Niche `T`** (`Vec`, `String`, `&T`, `NonZero*`, `Option<T>` payloads):
 ///   `Option<T>` has the same layout as `T`, so the scratch array is the same
@@ -166,8 +166,8 @@ extern crate std;
 ///   elides the temporary.
 /// * **Non-niche `T`** (`u64`, `f64`, small `#[derive(Copy)]` structs, …):
 ///   `Option<T>` carries a discriminant, so the scratch array is larger than
-///   the result. Depending on whether LLVM folds `map(Option::unwrap)` in
-///   place, peak is **2×–3×** the result size. For `N = 4096` of `u64` that
+///   the result. Depending on whether LLVM folds the transpose in place,
+///   peak is **2×–3×** the result size. For `N = 4096` of `u64` that
 ///   is 64–96 KiB vs a 32 KiB result. If stack is tight for a non-niche
 ///   primitive `T`, prefer the `T: Copy`-specialized [`array_successors_copy`],
 ///   which is unconditionally 1×.
@@ -205,6 +205,7 @@ extern crate std;
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn array_successors<T, F, const N: usize>(first: T, mut succ: F) -> [T; N]
 where
     F: FnMut(&T) -> T,
@@ -215,16 +216,22 @@ where
         for k in 1..N {
             // `staged[k - 1]` holds the previous value; the borrow ends
             // before the write to `staged[k]` (NLL).
-            staged[k] = Some(succ(
-                staged[k - 1]
-                    .as_ref()
-                    .expect("array-successors: unfilled slot at relay time"),
-            ));
+            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap_or_else(|| {
+                panic!("array-successors: unfilled slot {} at relay time", k - 1)
+            })));
         }
     }
-    // `expect` (not `unwrap`) so a future refactor that breaks the
-    // "every slot is Some" invariant produces a targeted panic message.
-    staged.map(|slot| slot.expect("array-successors: unfilled slot at unwrap time"))
+    // `unwrap_staged` carries the slot index into its panic message, so a
+    // future refactor that breaks the "every slot is Some" invariant produces
+    // a targeted panic rather than a mystery.
+    // `take` moves each filled slot out in place instead of moving the whole
+    // staging array into `map`; the result is built index-for-index. The
+    // index-preserving transpose is order-independent: every slot is filled
+    // before this runs, so call order cannot change which value lands where.
+    core::array::from_fn(|k| match staged[k].take() {
+        Some(value) => value,
+        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+    })
 }
 
 /// Build a `[T; N]` whose **first** element is derived from a seed.
@@ -273,6 +280,7 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn array_successors_with<S, T, F, G, const N: usize>(seed: S, first: F, mut succ: G) -> [T; N]
 where
     F: FnOnce(&S) -> T,
@@ -282,14 +290,18 @@ where
     if N > 0 {
         staged[0] = Some(first(&seed));
         for k in 1..N {
-            staged[k] = Some(succ(
-                staged[k - 1]
-                    .as_ref()
-                    .expect("array-successors: unfilled slot at relay time"),
-            ));
+            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap_or_else(|| {
+                panic!("array-successors: unfilled slot {} at relay time", k - 1)
+            })));
         }
     }
-    staged.map(|slot| slot.expect("array-successors: unfilled slot at unwrap time"))
+    // `take` moves each filled slot out in place; `from_fn` builds the result
+    // index-for-index. The transpose is order-independent because every slot
+    // is filled before it starts, and the panic names the offending slot.
+    core::array::from_fn(|k| match staged[k].take() {
+        Some(value) => value,
+        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+    })
 }
 
 /// Fallible counterpart of [`array_successors`].
@@ -335,6 +347,7 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn try_array_successors<T, F, const N: usize>(first: T, mut succ: F) -> Option<[T; N]>
 where
     F: FnMut(&T) -> Option<T>,
@@ -343,14 +356,17 @@ where
     if N > 0 {
         staged[0] = Some(first);
         for k in 1..N {
-            staged[k] = Some(succ(
-                staged[k - 1]
-                    .as_ref()
-                    .expect("array-successors: unfilled slot at relay time"),
-            )?);
+            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap_or_else(|| {
+                panic!("array-successors: unfilled slot {} at relay time", k - 1)
+            }))?);
         }
     }
-    Some(staged.map(|slot| slot.expect("array-successors: unfilled slot at unwrap time")))
+    // `take` moves each filled slot out in place; `from_fn` builds the result
+    // index-for-index (see `array_successors`).
+    Some(core::array::from_fn(|k| match staged[k].take() {
+        Some(value) => value,
+        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+    }))
 }
 
 /// Build a `[T; N]` by repeatedly applying `f` to a mutable state.
@@ -396,6 +412,7 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn array_unfold<T, S, F, const N: usize>(mut state: S, mut f: F) -> [T; N]
 where
     F: FnMut(&mut S) -> T,
@@ -404,7 +421,13 @@ where
     for slot in &mut staged {
         *slot = Some(f(&mut state));
     }
-    staged.map(|slot| slot.expect("array-successors: unfilled slot at unwrap time"))
+    // `take` moves each filled slot out in place; `from_fn` builds the result
+    // index-for-index. The transpose is order-independent because every slot
+    // is filled before it starts, and the panic names the offending slot.
+    core::array::from_fn(|k| match staged[k].take() {
+        Some(value) => value,
+        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+    })
 }
 
 /// Fallible counterpart of [`array_unfold`].
@@ -449,6 +472,7 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn try_array_unfold<T, S, F, const N: usize>(mut state: S, mut f: F) -> Option<[T; N]>
 where
     F: FnMut(&mut S) -> Option<T>,
@@ -457,7 +481,12 @@ where
     for slot in &mut staged {
         *slot = Some(f(&mut state)?);
     }
-    Some(staged.map(|slot| slot.expect("array-successors: unfilled slot at unwrap time")))
+    // `take` moves each filled slot out in place; `from_fn` builds the result
+    // index-for-index (see `array_successors`).
+    Some(core::array::from_fn(|k| match staged[k].take() {
+        Some(value) => value,
+        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+    }))
 }
 
 /// Fallible counterpart of [`array_successors_with`]: the first element is
@@ -495,6 +524,7 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn try_array_successors_with<S, T, F, G, const N: usize>(
     seed: S,
     first: F,
@@ -510,24 +540,36 @@ where
     if N > 0 {
         staged[0] = Some(first(&seed));
         for k in 1..N {
-            staged[k] = Some(succ(
-                staged[k - 1]
-                    .as_ref()
-                    .expect("array-successors: unfilled slot at relay time"),
-            )?);
+            staged[k] = Some(succ(staged[k - 1].as_ref().unwrap_or_else(|| {
+                panic!("array-successors: unfilled slot {} at relay time", k - 1)
+            }))?);
         }
     }
-    Some(staged.map(|slot| slot.expect("array-successors: unfilled slot at unwrap time")))
+    // `take` moves each filled slot out in place; `from_fn` builds the result
+    // index-for-index (see `array_successors`).
+    Some(core::array::from_fn(|k| match staged[k].take() {
+        Some(value) => value,
+        None => panic!("array-successors: unfilled slot {k} at unwrap time"),
+    }))
 }
 
 /// `T: Copy`-specialized counterpart of [`array_successors`].
 ///
-/// When `T: Copy`, the `Option<T>` staging layer is unnecessary: `Option<T>`
-/// is itself `Copy`, and a plain `[T; N]` can be filled directly with a
-/// single initialisation (`[first; N]`, a `memset`-style store) plus a relay
-/// loop that borrows `&arr[k-1]` on each step. This is **unconditionally 1×
-/// stack** (no `Option` discriminant, no `map(Option::unwrap)` transpose)
-/// and avoids the per-step niche/discriminant load the general path does.
+/// When `T: Copy`, the `Option<T>` staging layer is unnecessary: a plain
+/// `[T; N]` can be filled directly with a single initialisation
+/// (`[first; N]`) plus a relay loop that passes the previous element to
+/// `succ` **by value**. This is **unconditionally 1× stack** (no `Option`
+/// discriminant, no `map(Option::unwrap)` transpose) and avoids the per-step
+/// niche/discriminant load the general path does.
+///
+/// Relaying by value (rather than `&arr[k-1]`) keeps a pointer into `arr` from
+/// escaping into an opaque `succ`, and is more ergonomic for `Copy` types.
+/// It does **not** currently change the store count: `[first; N]` lowers to a
+/// bulk fill, so with an opaque `succ` the dead pre-stores survive and the
+/// array still costs `2N - 1` stores. When `succ` inlines, LLVM typically
+/// removes the dead pre-stores, leaving `N` stores. Reaching `N` with an
+/// opaque `succ` would need a macro-unrolled literal-`N` chain or `unsafe`;
+/// see the README's "What was deliberately not done".
 ///
 /// The closure is called exactly `N - 1` times (zero for `N <= 1`); for
 /// `N == 0`, no closure is called and an empty array is returned.
@@ -554,14 +596,17 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn array_successors_copy<T, F, const N: usize>(first: T, mut succ: F) -> [T; N]
 where
     T: Copy,
-    F: FnMut(&T) -> T,
+    F: FnMut(T) -> T,
 {
     let mut arr = [first; N];
-    for k in 1..N {
-        arr[k] = succ(&arr[k - 1]);
+    let mut prev = first;
+    for slot in arr.iter_mut().skip(1) {
+        prev = succ(prev);
+        *slot = prev;
     }
     arr
 }
@@ -586,6 +631,7 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn array_successors_with_copy<S, T, F, G, const N: usize>(
     seed: S,
     first: F,
@@ -594,15 +640,18 @@ pub fn array_successors_with_copy<S, T, F, G, const N: usize>(
 where
     T: Copy,
     F: FnOnce(&S) -> T,
-    G: FnMut(&T) -> T,
+    G: FnMut(T) -> T,
 {
     if N == 0 {
         // `[T; 0]` is ZST; `from_fn` never calls the closure.
         return core::array::from_fn(|_| unreachable!());
     }
-    let mut arr = [first(&seed); N];
-    for k in 1..N {
-        arr[k] = succ(&arr[k - 1]);
+    let first = first(&seed);
+    let mut arr = [first; N];
+    let mut prev = first;
+    for slot in arr.iter_mut().skip(1) {
+        prev = succ(prev);
+        *slot = prev;
     }
     arr
 }
@@ -629,6 +678,7 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn array_unfold_copy<T, S, F, const N: usize>(mut state: S, mut f: F) -> [T; N]
 where
     T: Copy,
@@ -677,18 +727,21 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn try_array_successors_copy<T, F, const N: usize>(first: T, mut succ: F) -> Option<[T; N]>
 where
     T: Copy,
-    F: FnMut(&T) -> Option<T>,
+    F: FnMut(T) -> Option<T>,
 {
     // `[first; N]` is a single `T: Copy` store replicated `N` times: no
     // `unsafe`, no uninitialised (or otherwise invalid) `T` is ever created.
     // For `N == 0` it is empty and `succ` is never called, so no guard is
     // needed here.
     let mut arr = [first; N];
-    for k in 1..N {
-        arr[k] = succ(&arr[k - 1])?;
+    let mut prev = first;
+    for slot in arr.iter_mut().skip(1) {
+        prev = succ(prev)?;
+        *slot = prev;
     }
     Some(arr)
 }
@@ -717,6 +770,7 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn try_array_successors_with_copy<S, T, F, G, const N: usize>(
     seed: S,
     first: F,
@@ -725,7 +779,7 @@ pub fn try_array_successors_with_copy<S, T, F, G, const N: usize>(
 where
     T: Copy,
     F: FnOnce(&S) -> T,
-    G: FnMut(&T) -> Option<T>,
+    G: FnMut(T) -> Option<T>,
 {
     if N == 0 {
         // `first` is a closure, so it must not run. `[T; 0]` cannot be written
@@ -734,9 +788,12 @@ where
         // so the `unreachable!()` is genuinely unreachable.
         return Some(core::array::from_fn(|_| unreachable!()));
     }
-    let mut arr = [first(&seed); N];
-    for k in 1..N {
-        arr[k] = succ(&arr[k - 1])?;
+    let first = first(&seed);
+    let mut arr = [first; N];
+    let mut prev = first;
+    for slot in arr.iter_mut().skip(1) {
+        prev = succ(prev)?;
+        *slot = prev;
     }
     Some(arr)
 }
@@ -767,6 +824,7 @@ where
 /// ```
 #[must_use]
 #[inline]
+#[track_caller]
 pub fn try_array_unfold_copy<T, S, F, const N: usize>(mut state: S, mut f: F) -> Option<[T; N]>
 where
     T: Copy,

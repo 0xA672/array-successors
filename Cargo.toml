@@ -1,6 +1,6 @@
 [package]
 name = "array-successors"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 authors = ["0xA672"]
 license = "MIT OR Apache-2.0"
@@ -12,7 +12,7 @@ readme = "README.md"
 keywords = ["array", "successors", "iterate", "no_std", "fixed-size"]
 categories = ["algorithms", "no-std", "data-structures"]
 rust-version = "1.63"
-exclude = ["/target", "*.swp", ".DS_Store"]
+exclude = ["/target", "/.atomcode", "*.swp", ".DS_Store"]
 
 # Everything is built on `core`, so the crate is inherently `no_std` and needs
 # no feature flags. A `std` feature will be introduced only if an API that

@@ -11,12 +11,14 @@ use crate::{
     try_array_successors_with, try_array_successors_with_copy, try_array_unfold,
     try_array_unfold_copy,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::string::String;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::vec::Vec;
 
 /// A value that records its own construction and destruction.
 ///
@@ -45,8 +47,8 @@ impl DropCounted {
     }
 
     fn build<const N: usize>(live: &Rc<Cell<i32>>) -> [DropCounted; N] {
-        array_successors(DropCounted::new(0, &live), |prev: &DropCounted| {
-            DropCounted::new(prev.value + 1, &live)
+        array_successors(DropCounted::new(0, live), |prev: &DropCounted| {
+            DropCounted::new(prev.value + 1, live)
         })
     }
 
@@ -289,20 +291,88 @@ fn call_counts_successors() {
 
 #[test]
 fn call_counts_with() {
-    let calls = Cell::new(0);
+    let first_calls = Cell::new(0);
+    let succ_calls = Cell::new(0);
     let _ = array_successors_with::<i32, i32, _, _, 5>(
         0,
         |_| {
-            calls.set(calls.get() + 1);
+            first_calls.set(first_calls.get() + 1);
             10
         },
         |_p| {
-            calls.set(calls.get() + 1);
+            succ_calls.set(succ_calls.get() + 1);
             1
         },
     );
-    // N generator calls total: 1 for `first` + (N-1) for `succ`.
-    assert_eq!(calls.get(), 5, "N calls for N = 5 (1 + N-1)");
+    assert_eq!(first_calls.get(), 1, "`first` runs exactly once");
+    assert_eq!(succ_calls.get(), 4, "`succ` runs N - 1 times");
+
+    // N == 1: `first` runs once, `succ` never.
+    let first_calls = Cell::new(0);
+    let succ_calls = Cell::new(0);
+    let _ = array_successors_with::<i32, i32, _, _, 1>(
+        0,
+        |_| {
+            first_calls.set(first_calls.get() + 1);
+            10
+        },
+        |_p| {
+            succ_calls.set(succ_calls.get() + 1);
+            1
+        },
+    );
+    assert_eq!(first_calls.get(), 1);
+    assert_eq!(succ_calls.get(), 0);
+
+    // N == 0: neither closure runs.
+    let first_calls = Cell::new(0);
+    let succ_calls = Cell::new(0);
+    let _: [i32; 0] = array_successors_with(
+        0,
+        |_| {
+            first_calls.set(first_calls.get() + 1);
+            10
+        },
+        |_p| {
+            succ_calls.set(succ_calls.get() + 1);
+            1
+        },
+    );
+    assert_eq!(first_calls.get(), 0, "`first` must not run for N == 0");
+    assert_eq!(succ_calls.get(), 0, "`succ` must not run for N == 0");
+
+    // Same contract for the `T: Copy` seed-first constructor.
+    let first_calls = Cell::new(0);
+    let succ_calls = Cell::new(0);
+    let _: [i32; 5] = array_successors_with_copy(
+        0,
+        |_| {
+            first_calls.set(first_calls.get() + 1);
+            10
+        },
+        |p| {
+            succ_calls.set(succ_calls.get() + 1);
+            p + 1
+        },
+    );
+    assert_eq!(first_calls.get(), 1);
+    assert_eq!(succ_calls.get(), 4);
+
+    let first_calls = Cell::new(0);
+    let succ_calls = Cell::new(0);
+    let _: [i32; 0] = array_successors_with_copy(
+        0,
+        |_| {
+            first_calls.set(first_calls.get() + 1);
+            10
+        },
+        |p| {
+            succ_calls.set(succ_calls.get() + 1);
+            p + 1
+        },
+    );
+    assert_eq!(first_calls.get(), 0);
+    assert_eq!(succ_calls.get(), 0);
 }
 
 #[test]
@@ -365,6 +435,207 @@ fn try_unfold_fails_at_first_none() {
 }
 
 #[test]
+fn relay_identity_general() {
+    // `succ` must receive the *immediately previous element*, not the seed and
+    // not a clone. Value-equality tests cannot distinguish an off-by-one relay
+    // when values repeat, so compare allocation identity instead.
+    let seen = RefCell::new(Vec::new());
+    let first = Rc::new(0i32);
+    let arr: [Rc<i32>; 4] = array_successors(first, |prev: &Rc<i32>| {
+        seen.borrow_mut().push(Rc::as_ptr(prev));
+        Rc::new(**prev + 1)
+    });
+    let seen = seen.into_inner();
+    assert_eq!(seen.len(), 3);
+    for (k, ptr) in seen.iter().enumerate() {
+        assert!(
+            std::ptr::eq(*ptr, Rc::as_ptr(&arr[k])),
+            "succ call {k} did not receive arr[{k}]"
+        );
+    }
+}
+
+#[test]
+fn relay_identity_with_general() {
+    let seen = RefCell::new(Vec::new());
+    let seed = Rc::new(5i32);
+    let arr: [Rc<i32>; 3] = array_successors_with(
+        seed,
+        |s| Rc::new(**s + 1),
+        |prev: &Rc<i32>| {
+            seen.borrow_mut().push(Rc::as_ptr(prev));
+            Rc::new(**prev + 1)
+        },
+    );
+    let seen = seen.into_inner();
+    assert_eq!(seen.len(), 2);
+    for (k, ptr) in seen.iter().enumerate() {
+        assert!(
+            std::ptr::eq(*ptr, Rc::as_ptr(&arr[k])),
+            "succ call {k} did not receive the first/previous element"
+        );
+    }
+}
+
+#[test]
+fn relay_identity_copy() {
+    static XS: [i32; 5] = [10, 20, 30, 40, 50];
+
+    let seen = RefCell::new(Vec::new());
+    let arr: [&'static i32; 4] = array_successors_copy(&XS[0], |prev| {
+        seen.borrow_mut().push(prev as *const i32);
+        let next = match *prev {
+            10 => 1,
+            20 => 2,
+            _ => 3,
+        };
+        &XS[next]
+    });
+    let seen = seen.into_inner();
+    assert_eq!(seen.len(), 3);
+    for (k, ptr) in seen.iter().enumerate() {
+        assert!(
+            std::ptr::eq(*ptr, arr[k]),
+            "copy succ call {k} did not receive arr[{k}]"
+        );
+    }
+
+    // Seed-first: the first relay step must receive the seed-derived first
+    // element, never the seed itself.
+    let seen = RefCell::new(Vec::new());
+    let arr: [&'static i32; 3] = array_successors_with_copy(
+        99i32,
+        |_| &XS[0],
+        |prev| {
+            seen.borrow_mut().push(prev as *const i32);
+            let next = match *prev {
+                10 => 1,
+                20 => 2,
+                _ => 3,
+            };
+            &XS[next]
+        },
+    );
+    let seen = seen.into_inner();
+    assert_eq!(seen.len(), 2);
+    for (k, ptr) in seen.iter().enumerate() {
+        assert!(
+            std::ptr::eq(*ptr, arr[k]),
+            "copy seed-first succ call {k} did not receive the first/previous element"
+        );
+    }
+}
+
+#[test]
+fn with_seed_dropped_exactly_once() {
+    // Success: the seed is borrowed by `first`, then dropped exactly once.
+    let live = Rc::new(Cell::new(0));
+    let res: [i32; 3] =
+        array_successors_with(DropCounted::new(7, &live), |s| s.value as i32, |p| p + 1);
+    assert_eq!(res, [7, 8, 9]);
+    assert_eq!(live.get(), 0, "seed must be dropped exactly once");
+
+    // N == 0: `first` does not run, seed still drops exactly once.
+    let live = Rc::new(Cell::new(0));
+    let empty: [i32; 0] = array_successors_with(
+        DropCounted::new(7, &live),
+        |_| unreachable!(),
+        |_| unreachable!(),
+    );
+    assert!(empty.is_empty());
+    assert_eq!(live.get(), 0, "N == 0 seed must be dropped exactly once");
+
+    // Panic in `first`: unwinding drops the seed exactly once.
+    let live = Rc::new(Cell::new(0));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _: [i32; 3] = array_successors_with(
+            DropCounted::new(7, &live),
+            |_| -> i32 { std::panic::panic_any("boom") },
+            |p| p + 1,
+        );
+    }));
+    assert!(result.is_err(), "panic in `first` must propagate");
+    assert_eq!(live.get(), 0, "seed must be dropped exactly once on panic");
+
+    // Same seed contract for the `T: Copy` seed-first constructor.
+    let live = Rc::new(Cell::new(0));
+    let res: [i32; 3] =
+        array_successors_with_copy(DropCounted::new(7, &live), |s| s.value as i32, |p| p + 1);
+    assert_eq!(res, [7, 8, 9]);
+    assert_eq!(live.get(), 0);
+
+    let live = Rc::new(Cell::new(0));
+    let empty: [i32; 0] =
+        array_successors_with_copy(DropCounted::new(7, &live), |_| unreachable!(), |p| p);
+    assert!(empty.is_empty());
+    assert_eq!(live.get(), 0);
+
+    let live = Rc::new(Cell::new(0));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _: [i32; 3] = array_successors_with_copy(
+            DropCounted::new(7, &live),
+            |_| -> i32 { std::panic::panic_any("boom") },
+            |p| p + 1,
+        );
+    }));
+    assert!(result.is_err());
+    assert_eq!(live.get(), 0);
+
+    // Fallible seed-first constructors follow the same drop contract.
+    let live = Rc::new(Cell::new(0));
+    let res: Option<[i32; 3]> = try_array_successors_with(
+        DropCounted::new(7, &live),
+        |s| s.value as i32,
+        |p| Some(p + 1),
+    );
+    assert_eq!(res, Some([7, 8, 9]));
+    assert_eq!(live.get(), 0);
+
+    let live = Rc::new(Cell::new(0));
+    let empty: Option<[i32; 0]> =
+        try_array_successors_with(DropCounted::new(7, &live), |_| unreachable!(), |_| None);
+    assert_eq!(empty, Some([]));
+    assert_eq!(live.get(), 0);
+
+    let live = Rc::new(Cell::new(0));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _: Option<[i32; 3]> = try_array_successors_with(
+            DropCounted::new(7, &live),
+            |_| -> i32 { std::panic::panic_any("boom") },
+            |p| Some(p + 1),
+        );
+    }));
+    assert!(result.is_err());
+    assert_eq!(live.get(), 0);
+
+    let live = Rc::new(Cell::new(0));
+    let res: Option<[i32; 3]> = try_array_successors_with_copy(
+        DropCounted::new(7, &live),
+        |s| s.value as i32,
+        |p| Some(p + 1),
+    );
+    assert_eq!(res, Some([7, 8, 9]));
+    assert_eq!(live.get(), 0);
+
+    let live = Rc::new(Cell::new(0));
+    let empty: Option<[i32; 0]> =
+        try_array_successors_with_copy(DropCounted::new(7, &live), |_| unreachable!(), |_| None);
+    assert_eq!(empty, Some([]));
+    assert_eq!(live.get(), 0);
+
+    let live = Rc::new(Cell::new(0));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _: Option<[i32; 3]> = try_array_successors_with_copy(
+            DropCounted::new(7, &live),
+            |_| -> i32 { std::panic::panic_any("boom") },
+            |p| Some(p + 1),
+        );
+    }));
+    assert!(result.is_err());
+    assert_eq!(live.get(), 0);
+}
+
+#[test]
 fn n_zero_empty() {
     let a: [i32; 0] = array_successors(0, |_| 1);
     assert!(a.is_empty());
@@ -412,6 +683,49 @@ fn zst() {
     assert_eq!(a.len(), 3);
     let b: Option<[(); 2]> = try_array_unfold((), |_| Some(()));
     assert_eq!(b, Some([(), ()]));
+}
+
+static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+/// A zero-sized type that is *not* drop-glue-free: this exercises
+/// `[Option<ZstDrop>; N]` staging and the `from_fn`/`take` transpose with a
+/// `T` that runs `Drop` but occupies no bytes.
+#[derive(Debug)]
+struct ZstDrop;
+
+impl Drop for ZstDrop {
+    fn drop(&mut self) {
+        ZST_DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn zst_with_drop_glue() {
+    ZST_DROPS.store(0, Ordering::SeqCst);
+    {
+        let a: [ZstDrop; 4] = array_successors(ZstDrop, |_| ZstDrop);
+        assert_eq!(a.len(), 4);
+    }
+    assert_eq!(
+        ZST_DROPS.load(Ordering::SeqCst),
+        4,
+        "each staged ZST dropped exactly once"
+    );
+
+    ZST_DROPS.store(0, Ordering::SeqCst);
+    let res: Option<[ZstDrop; 3]> = try_array_successors(ZstDrop, |_| Some(ZstDrop));
+    assert!(res.is_some());
+    drop(res);
+    assert_eq!(ZST_DROPS.load(Ordering::SeqCst), 3);
+
+    ZST_DROPS.store(0, Ordering::SeqCst);
+    let res: Option<[ZstDrop; 4]> = try_array_successors(ZstDrop, |_| None);
+    assert!(res.is_none());
+    assert_eq!(
+        ZST_DROPS.load(Ordering::SeqCst),
+        1,
+        "the already-staged ZST is dropped on early exit"
+    );
 }
 
 #[test]
@@ -474,7 +788,7 @@ fn fibonacci_unfold() {
     let fib = array_unfold((0i32, 1i32), |state| {
         let out = state.0;
         state.0 = state.1;
-        state.1 = out + state.1;
+        state.1 += out;
         out
     });
     assert_eq!(fib, [0, 1, 1, 2, 3, 5, 8, 13]);
@@ -522,8 +836,10 @@ fn manually_drop_string_payload() {
 // ── 3.4: large-`N` smoke test ────────────────────────────────────────────────
 
 #[test]
-#[ignore = "requires 128 KiB+ main-thread stack; run with `ulimit -s unlimited`"]
 fn large_n_smoke() {
+    // Peak stack here is well under the 2 MiB default test-thread stack; this
+    // used to be `#[ignore]`d on the mistaken assumption that it needed the
+    // main-thread stack.
     let a: [u64; 8192] = array_successors(0u64, |p| p.wrapping_add(1));
     assert_eq!(a[8191], 8191);
 
@@ -575,7 +891,7 @@ fn try_copy_successors() {
     assert_eq!(a, Some([1, 2, 3, 4]));
 
     let b: Option<[i32; 5]> =
-        try_array_successors_copy(1, |p| if *p >= 3 { None } else { Some(p + 1) });
+        try_array_successors_copy(1, |p| if p >= 3 { None } else { Some(p + 1) });
     assert_eq!(b, None);
 
     let c: Option<[i32; 0]> = try_array_successors_copy(0, |_| None);
@@ -639,8 +955,11 @@ fn copy_family_supports_niche_copy_types() {
 
     // `NonZeroU32`: zero is not a valid value by construction.
     let seed = core::num::NonZeroU32::new(1).unwrap();
-    let e: Option<[core::num::NonZeroU32; 3]> =
-        try_array_unfold_copy(seed, |s| core::num::NonZeroU32::new(s.get() + 1));
+    let e: Option<[core::num::NonZeroU32; 3]> = try_array_unfold_copy(seed, |s| {
+        let out = *s;
+        *s = core::num::NonZeroU32::new(s.get() + 1)?;
+        Some(out)
+    });
     assert_eq!(
         e,
         Some([
@@ -798,7 +1117,7 @@ fn try_copy_aborts_at_first_none() {
         let calls = Cell::new(0);
         let res: Option<[i32; 4]> = try_array_successors_copy(0, |p| {
             calls.set(calls.get() + 1);
-            if *p == k {
+            if p == k {
                 None
             } else {
                 Some(p + 1)
@@ -840,7 +1159,7 @@ fn try_copy_aborts_at_first_none() {
             |_| 1,
             |p| {
                 calls.set(calls.get() + 1);
-                if *p == k + 1 {
+                if p == k + 1 {
                     None
                 } else {
                     Some(p + 1)

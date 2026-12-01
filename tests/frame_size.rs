@@ -1,7 +1,7 @@
 //! Frame-size smoke check (CI-gated).
 //!
 //! Verifies that the stack frame for `array_successors::<u64, _, 64>` does not
-//! exceed `3 * N * size_of::<u64>()` bytes, catching any codegen regression
+//! exceed `3 * N * size_of::<u64>() + 64` bytes, catching any codegen regression
 //! that blows up the `Option<u64>` staging layout. Gated to `x86_64` (the
 //! target the bound is calibrated for) and `#[ignore]`d so a plain
 //! `cargo test` does not fail on non-x86_64 hosts; run it explicitly in CI:
@@ -13,16 +13,21 @@
 //! The authoritative per-target measurement is `cargo asm`; this test is a
 //! coarse, regression-oriented guard.
 //!
-//! # Why this measures the stack pointer
+//! # Why the RSP read must straddle the callee's prologue
 //!
-//! Taking the address of a local before and after the call measures nothing:
-//! both addresses are the same local, so the delta is always zero and the
-//! assertion passes vacuously. Instead the RSP is read *around* the call, so
-//! the delta is the stack the (inlined) call actually consumed.
+//! Reading RSP in `probe()` immediately before and after the call does not
+//! work: when `array_successors` inlines (the case this test targets), its
+//! stack allocas become part of `probe`'s frame and the prologue/epilogue
+//! inserter hoists them into a single stack adjustment *at function entry*,
+//! before the first read. If the call is outlined, the callee's frame is
+//! established and torn down inside the call, so the caller-side delta is
+//! zero again. Both paths measure zero.
 //!
-//! The probe only sees the staging bytes if `array_successors` inlines into
-//! `probe()`; if it is ever outlined, the delta is zero and the test fails
-//! loudly instead of silently passing. Run it in release mode.
+//! Instead, `measured()` reads RSP *inside itself*, after its own prologue
+//! (which contains the inlined staging allocas), and `probe()` subtracts that
+//! from its own pre-call RSP. The delta is therefore `measured`'s frame plus
+//! the return address. A delta at or below `N * 8` means the staging bytes
+//! escaped measurement (the call was outlined), which fails loudly.
 
 #![allow(unused_imports)]
 
@@ -48,34 +53,72 @@ mod x86_64 {
         rsp
     }
 
-    /// Bytes of stack consumed by the (inlined) `array_successors` call.
+    /// The call is inlined here, so this function's frame contains the staging
+    /// allocas. RSP is read after the prologue and before the call is lowered.
+    /// The tuple result is returned through an sret pointer; the measured
+    /// delta is this function's frame plus the return address pushed by the
+    /// caller.
+    #[inline(never)]
+    fn measured() -> ([u64; N], u64) {
+        let sp = rsp();
+        let arr = array_successors::<u64, _, { N }>(0u64, |p| p.wrapping_add(1));
+        (arr, sp)
+    }
+
     #[inline(never)]
     fn probe() -> u64 {
-        let entry = rsp();
-        let arr = array_successors::<u64, _, { N }>(0u64, |p| p.wrapping_add(1));
-        let after = rsp();
+        let outer = rsp();
+        let (arr, inner) = measured();
         black_box(&arr);
-        entry.saturating_sub(after)
+        // `measured`'s frame plus the return address pushed by the call.
+        outer.saturating_sub(inner)
     }
 
     #[test]
     #[ignore = "frame-size guard; run with `cargo test --release --test frame_size -- --ignored`"]
     fn array_successors_u64_frame_is_bounded() {
         let delta = probe();
-        // A zero delta means the call was outlined (or the build is debug) and
-        // this probe therefore measured nothing — fail loudly rather than pass
-        // vacuously.
+        // A delta at or below `N * 8` means the staging bytes were not part of
+        // `measured`'s frame: the call was outlined (or this is a debug build
+        // with a different layout). Fail loudly rather than pass vacuously.
+        let floor = (N * 8) as u64;
         assert!(
-            delta > 0,
-            "probe measured no stack growth for array_successors::<u64, _, {N}>; \
-             the call was outlined or this is a debug build — run with --release"
+            delta > floor,
+            "probe measured {delta} bytes for array_successors::<u64, _, {N}>; \
+             expected more than {floor} — the call was outlined or this is a \
+             debug build — run with --release"
         );
         // Allow up to 3 * N * 8 bytes: the worst-case 3x non-niche bound the
-        // docs promise. A real regression to 4x would exceed this.
-        let limit = 3 * N * 8;
+        // docs promise, plus the return address and alignment slack. A real
+        // regression to 4x would exceed this.
+        let limit = (3 * N * 8 + 64) as u64;
         assert!(
-            delta <= limit as u64,
+            delta <= limit,
             "frame delta {delta} exceeds {limit}-byte bound for N={N} u64"
         );
+    }
+
+    /// Belt-and-suspenders: run the constructor on a thread whose stack is
+    /// only slightly larger than the documented 3x bound. A regression that
+    /// blows the frame overflows the thread stack and crashes the test.
+    #[test]
+    #[ignore = "frame-size guard; run with `cargo test --release --test frame_size -- --ignored`"]
+    fn array_successors_u64_fits_bounded_thread_stack() {
+        // Debug builds have inflated frames; the bound is calibrated for
+        // release, which is what CI runs.
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let stack_size = 3 * N * core::mem::size_of::<u64>() + 8192;
+        let handle = std::thread::Builder::new()
+            .stack_size(stack_size)
+            .spawn(|| {
+                let arr = array_successors::<u64, _, { N }>(0u64, |p| p.wrapping_add(1));
+                black_box(arr)
+            })
+            .expect("spawn bounded-stack thread");
+        handle
+            .join()
+            .expect("constructor must fit the bounded stack");
     }
 }
