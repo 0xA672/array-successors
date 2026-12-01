@@ -66,7 +66,7 @@ scratch-array drop is unconditional.*
 
 ```toml
 [dependencies]
-array-successors = "0.2"
+array-successors = "0.3"
 ```
 
 ## Usage
