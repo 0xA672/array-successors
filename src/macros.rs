@@ -37,12 +37,31 @@
 //! All four helpers are `#[doc(hidden)]`; only the six public macros at the
 //! bottom of this file are API.
 
+/// The crate's single "bad `N`" diagnostic.
+///
+/// Every `*_static!` misuse funnels through here so the message cannot drift
+/// between the decrement table and the public macros' own argument parsing.
+/// `0..=32`, not `1..=32`: `0` is accepted by every macro (each has an explicit
+/// `0` arm), so `0` never reaches this diagnostic — but the bound it quotes must
+/// match the documented range.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __as_bad_n {
+    () => {
+        compile_error!(
+            "array-successors: the unrolled constructors need a literal `N` in `0..=32`; \
+             use the generic constructor for any other length"
+        )
+    };
+}
+
 /// Decrements the unrolled-element budget and re-enters the chain.
 ///
 /// `macro_rules!` has no arithmetic, so the decrement is a table: the arm
 /// writes the next-lower *literal token*, which is what lets
 /// [`__as_step!`](crate::__as_step)'s base-case arm (`0`) dispatch on it. The final arm turns a
-/// non-literal `N` (a `const`, say) into an actionable error.
+/// non-literal `N` (a `const`, say — or an out-of-range literal) into an
+/// actionable error.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __as_dec {
@@ -79,10 +98,7 @@ macro_rules! __as_dec {
     (31, $($rest:tt)*) => { $crate::__as_step!(30, $($rest)*) };
     (32, $($rest:tt)*) => { $crate::__as_step!(31, $($rest)*) };
     ($n:tt, $($rest:tt)*) => {
-        compile_error!(
-            "array-successors: the unrolled constructors need a literal `N` in `1..=32`; \
-             use the generic constructor for any other length"
-        )
+        $crate::__as_bad_n!()
     };
 }
 
@@ -275,6 +291,13 @@ macro_rules! array_successors_static {
     ($first:expr, $succ:expr, 0 $(,)?) => {
         []
     };
+    // `$n:tt` splits `-1` into `-` and `1`, so the token arm cannot report a
+    // negative length (it would leave a trailing token behind and produce a
+    // confusing "no rules expected token"). Matching the signed literal
+    // explicitly routes it to the canonical diagnostic.
+    ($first:expr, $succ:expr, - $n:literal $(,)?) => {
+        $crate::__as_bad_n!()
+    };
     ($first:expr, $succ:expr, $n:tt $(,)?) => {
         $crate::__as_begin!(succ, $n, $first, $succ)
     };
@@ -307,6 +330,9 @@ macro_rules! array_successors_with_static {
     ($seed:expr, $first:expr, $succ:expr, 0 $(,)?) => {
         []
     };
+    ($seed:expr, $first:expr, $succ:expr, - $n:literal $(,)?) => {
+        $crate::__as_bad_n!()
+    };
     ($seed:expr, $first:expr, $succ:expr, $n:tt $(,)?) => {
         $crate::__as_begin!(succ_with, $n, $seed, $first, $succ)
     };
@@ -335,6 +361,9 @@ macro_rules! array_successors_with_static {
 macro_rules! array_unfold_static {
     ($state:expr, $f:expr, 0 $(,)?) => {
         []
+    };
+    ($state:expr, $f:expr, - $n:literal $(,)?) => {
+        $crate::__as_bad_n!()
     };
     ($state:expr, $f:expr, $n:tt $(,)?) => {
         $crate::__as_begin!(unfold, $n, $state, $f)
@@ -374,6 +403,9 @@ macro_rules! try_array_successors_static {
     ($first:expr, $succ:expr, 0 $(,)?) => {
         Some([])
     };
+    ($first:expr, $succ:expr, - $n:literal $(,)?) => {
+        $crate::__as_bad_n!()
+    };
     ($first:expr, $succ:expr, $n:tt $(,)?) => {
         $crate::__as_begin!(try_succ, $n, $first, $succ)
     };
@@ -404,6 +436,9 @@ macro_rules! try_array_successors_static {
 macro_rules! try_array_successors_with_static {
     ($seed:expr, $first:expr, $succ:expr, 0 $(,)?) => {
         Some([])
+    };
+    ($seed:expr, $first:expr, $succ:expr, - $n:literal $(,)?) => {
+        $crate::__as_bad_n!()
     };
     ($seed:expr, $first:expr, $succ:expr, $n:tt $(,)?) => {
         $crate::__as_begin!(try_succ_with, $n, $seed, $first, $succ)
@@ -440,6 +475,9 @@ macro_rules! try_array_successors_with_static {
 macro_rules! try_array_unfold_static {
     ($state:expr, $f:expr, 0 $(,)?) => {
         Some([])
+    };
+    ($state:expr, $f:expr, - $n:literal $(,)?) => {
+        $crate::__as_bad_n!()
     };
     ($state:expr, $f:expr, $n:tt $(,)?) => {
         $crate::__as_begin!(try_unfold, $n, $state, $f)

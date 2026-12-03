@@ -1,3 +1,14 @@
+# Miri's semantics shift weekly, so the toolchain is pinned to a dated nightly
+# and bumped deliberately. `nightly-2026-10-04` ships a `miri` component and is
+# the toolchain the two runs below were validated against; re-verify both
+# aliasing models when moving the pin (Tree Borrows in particular has changed
+# behaviour across nightlies).
+#
+# Actions are pinned to full commit SHAs for the same supply-chain reason as in
+# `test.yml`:
+#   actions/checkout           11d5960a326750d5838078e36cf38b85af677262  # v4
+#   dtolnay/rust-toolchain     df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master
+
 name: miri
 
 on:
@@ -5,17 +16,22 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   miri:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-10-04
           components: miri
       - name: Run unit tests under Miri
         # The crate is `#![forbid(unsafe_code)]` (no raw pointers, no
@@ -28,19 +44,24 @@ jobs:
         # `Box::leak`).
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
-        run: cargo +nightly miri test --lib
+        # `cargo miri`, not `cargo +nightly miri`: the pinned dated nightly is
+        # the default toolchain for this job, and a bare `+nightly` would ask
+        # rustup for a channel that is not installed here.
+        run: cargo miri test --lib
 
   # Tree Borrows is a second, independent aliasing model: it catches UB classes
   # that Stacked Borrows (the default) does not, and vice versa.
   miri-tree-borrows:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-10-04
           components: miri
       - name: Run unit tests under Miri (Tree Borrows)
         env:
           MIRIFLAGS: -Zmiri-tree-borrows
-        run: cargo +nightly miri test --lib
+        run: cargo miri test --lib
+

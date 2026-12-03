@@ -254,12 +254,20 @@ pub fn array_successors<T, F, const N: usize>(first: T, mut succ: F) -> [T; N]
 where
     F: FnMut(&T) -> T,
 {
+    // `cur` is declared *before* the staging array on purpose: locals drop in
+    // reverse declaration order, so on an early return or a panic `staged`
+    // drops first (slots ascending, `None` slots being no-ops) and the not yet
+    // staged `cur` drops last. That makes the documented "the generic
+    // constructors drop in slot order" literally true instead of merely
+    // count-true. Deferred initialisation costs no codegen: the compiler knows
+    // the initialisation state statically on every path that can reach a drop.
+    let mut cur;
     let mut staged: [Option<T>; N] = core::array::from_fn(|_| None);
     if N > 0 {
         // Relay through a scalar: each slot is written exactly once and never
         // read back, so the step costs no discriminant load/branch. The relay
         // is a plain SSA chain for register-sized `T`.
-        let mut cur = first;
+        cur = first;
         for k in 1..N {
             let next = succ(&cur);
             staged[k - 1] = Some(cur);
@@ -267,13 +275,21 @@ where
         }
         staged[N - 1] = Some(cur);
     }
-    // `unwrap_staged` carries the slot index into its panic message, so a
+    // `unfilled_slot` carries the slot index into its panic message, so a
     // future refactor that breaks the "every slot is Some" invariant produces
     // a targeted panic rather than a mystery.
     // `take` moves each filled slot out in place instead of moving the whole
     // staging array into `map`; the result is built index-for-index. The
     // index-preserving transpose is order-independent: every slot is filled
     // before this runs, so call order cannot change which value lands where.
+    //
+    // A `staged.map(|slot| …)` transpose (one `map` closure with a counter for
+    // the panic index) was measured as an A/B experiment: it is exactly
+    // instruction-count-neutral (Callgrind `Ir`, rustc 1.95, opaque `succ`),
+    // because LLVM already deletes the dead `None` write-backs. It was not
+    // adopted: it buys no codegen and would make the *panic index* depend on
+    // `map`'s evaluation order, i.e. trade the crate's stated order
+    // independence for nothing. See the README's "deliberately not done".
     core::array::from_fn(|k| match staged[k].take() {
         Some(value) => value,
         None => unfilled_slot(k),
@@ -332,10 +348,13 @@ where
     F: FnOnce(&S) -> T,
     G: FnMut(&T) -> T,
 {
+    // `cur` before `staged`: see `array_successors` (reverse declaration order
+    // gives slot-order drops on the unwind path).
+    let mut cur;
     let mut staged: [Option<T>; N] = core::array::from_fn(|_| None);
     if N > 0 {
         // Relay through a scalar; see `array_successors`.
-        let mut cur = first(&seed);
+        cur = first(&seed);
         for k in 1..N {
             let next = succ(&cur);
             staged[k - 1] = Some(cur);
@@ -400,12 +419,15 @@ pub fn try_array_successors<T, F, const N: usize>(first: T, mut succ: F) -> Opti
 where
     F: FnMut(&T) -> Option<T>,
 {
+    // `cur` before `staged`: see `array_successors` (reverse declaration order
+    // gives slot-order drops on both the early-`None` and panic paths).
+    let mut cur;
     let mut staged: [Option<T>; N] = core::array::from_fn(|_| None);
     if N > 0 {
         // Relay through a scalar; see `array_successors`. On the first `None`
         // the staged elements and `cur` are dropped by ordinary local drops:
         // each already-produced element exactly once.
-        let mut cur = first;
+        cur = first;
         for k in 1..N {
             let next = succ(&cur)?;
             staged[k - 1] = Some(cur);
@@ -586,12 +608,15 @@ where
     F: FnOnce(&S) -> T,
     G: FnMut(&T) -> Option<T>,
 {
+    // `cur` before `staged`: see `array_successors` (reverse declaration order
+    // gives slot-order drops on both the early-`None` and panic paths).
+    let mut cur;
     let mut staged: [Option<T>; N] = core::array::from_fn(|_| None);
     // For N == 0 the loop below runs zero times; `first` is never called,
     // which is the documented behaviour.
     if N > 0 {
         // Relay through a scalar; see `array_successors`.
-        let mut cur = first(&seed);
+        cur = first(&seed);
         for k in 1..N {
             let next = succ(&cur)?;
             staged[k - 1] = Some(cur);
@@ -766,6 +791,18 @@ where
 /// `succ` is called **at most `N - 1` times** (zero for `N <= 1`) and is **not
 /// called again** once it returns `None`.
 ///
+/// # Cost of an early exit
+///
+/// The `[first; N]` bulk fill happens **before** the first fallible call, so a
+/// failure at step 1 still pays for `N` element stores; a failure at step `k`
+/// pays the fill plus `k - 1` overwritten slots. This is the price of 1× stack
+/// in safe Rust: a partially initialised `[T; N]` may not exist (it would have
+/// to be dropped), so the alternatives are a `MaybeUninit` + drop-guard design
+/// (`unsafe`, which this crate forbids) or scalar locals (which need a literal
+/// `N`). For a wide `Copy` payload with a high failure rate, the literal-`N`
+/// macro is pay-as-you-go:
+/// [`try_array_successors_static!`](crate::try_array_successors_static).
+///
 /// # Panics
 ///
 /// If `succ` panics, the panic propagates; the partially filled array is
@@ -807,6 +844,14 @@ where
 ///
 /// `first` is called **exactly once** (never for `N == 0`), `succ` **at most
 /// `N - 1` times**, and neither is called again after `succ` returns `None`.
+///
+/// # Cost of an early exit
+///
+/// Same asymmetry as [`try_array_successors_copy`]: `first` runs once, then
+/// `[first; N]` is bulk-filled, and only then does the first fallible `succ`
+/// call happen — so an immediate `None` still costs the whole fill. The
+/// literal-`N` macro [`try_array_successors_with_static!`](crate::try_array_successors_with_static)
+/// avoids that by unrolling instead of pre-filling.
 ///
 /// # Panics
 ///
@@ -859,6 +904,16 @@ where
 ///
 /// `f` is called **at most `N` times** (zero for `N == 0`) and is **not called
 /// again** once it returns `None`.
+///
+/// # Cost of an early exit
+///
+/// Unlike [`try_array_successors_copy`], the first call is already fail-fast:
+/// `[f(&mut state)?; N]` evaluates `f` **before** the bulk fill, so a `None`
+/// there costs nothing. A failure at step `k > 1` does pay the fill plus
+/// `k - 1` overwritten slots — the same safe-Rust floor, since a partially
+/// initialised `[T; N]` cannot exist. The literal-`N` macro
+/// [`try_array_unfold_static!`](crate::try_array_unfold_static) is
+/// pay-as-you-go.
 ///
 /// # Panics
 ///

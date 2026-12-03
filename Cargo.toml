@@ -36,15 +36,43 @@ version = "0.5"
 default-features = false
 optional = true
 
+# Same MSRV-isolation pattern as criterion: optional *normal* dependencies
+# behind a feature, never dev-dependencies. Dev-deps are built for every test
+# unit — including `cargo test --lib`, which the 1.63 MSRV gate runs — and
+# both trybuild and iai-callgrind need a rustc far newer than 1.63. Behind
+# their features they are only built by the jobs that opt in (`--features ui`
+# / `--features bench`), so the MSRV job never sees them.
+[dependencies.trybuild]
+version = "1.0"
+optional = true
+
+[dependencies.iai-callgrind]
+version = "0.16"
+optional = true
+
 [features]
-bench = ["dep:criterion"]
+bench = ["dep:criterion", "dep:iai-callgrind"]
+ui = ["dep:trybuild"]
 
 [[bench]]
 name = "successors"
 harness = false
 required-features = ["bench"]
 
+[[bench]]
+name = "iai_successors"
+harness = false
+required-features = ["bench"]
+
+# The compile-fail UI tests. The target is gated behind the `ui` feature so a
+# plain `cargo test` (and the MSRV job's `cargo test --lib`) does not build
+# trybuild; the pinned-toolchain CI job runs `cargo test --features ui --test ui`.
+[[test]]
+name = "ui"
+required-features = ["ui"]
+
 [package.metadata.docs.rs]
-# The only feature is `bench`, which exists to pull in criterion for
-# `cargo bench`; docs never need it. (`all-features = true` would compile it.)
+# `bench` exists to pull in criterion/iai-callgrind for `cargo bench`; `ui`
+# pulls in trybuild for the compile-fail tests. Docs never need either.
+# (`all-features = true` would compile them all.)
 features = []

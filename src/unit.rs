@@ -213,6 +213,47 @@ fn panic_in_succ_with_is_clean() {
     }
 }
 
+/// `try_array_successors_with` is the one general constructor that combines the
+/// `if N > 0` guard, seed staging, an `FnOnce` first call and `?` inside the
+/// relay loop — so its unwind path is worth pinning separately from the
+/// `try_array_successors` case above.
+#[test]
+fn panic_in_try_succ_with_is_clean() {
+    // `first` panics before any element is produced.
+    let live = Rc::new(Cell::new(0));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _res: Option<[DropCounted; 4]> = try_array_successors_with(
+            0u64,
+            |_seed: &u64| -> DropCounted { std::panic::panic_any("boom") },
+            |prev: &DropCounted| Some(DropCounted::new(prev.value + 1, &live)),
+        );
+        unreachable!()
+    }));
+    assert!(result.is_err(), "panic in `first` must propagate");
+    assert_eq!(live.get(), 0, "nothing to leak when `first` panics");
+
+    // `succ` runs for `k == 1..=3` (N = 4): first, middle, last.
+    for panic_at in 1..=3u64 {
+        let live = Rc::new(Cell::new(0));
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _res: Option<[DropCounted; 4]> = try_array_successors_with(
+                0u64,
+                |seed| DropCounted::new(*seed, &live),
+                |prev| {
+                    let next = prev.value + 1;
+                    if next == panic_at {
+                        std::panic::panic_any("boom");
+                    }
+                    Some(DropCounted::new(next, &live))
+                },
+            );
+            unreachable!()
+        }));
+        assert!(result.is_err(), "panic must propagate");
+        assert_eq!(live.get(), 0, "panic at succ step {panic_at}");
+    }
+}
+
 #[test]
 fn panic_in_try_succ_is_clean() {
     let live = Rc::new(Cell::new(0));
@@ -1450,4 +1491,280 @@ fn static_macros_edge_lengths() {
         assert_eq!(arr[3].value, 3);
     }
     assert_eq!(live.get(), 0, "each element dropped exactly once");
+}
+
+/// Runs `f` under `catch_unwind` and asserts two things at once: the panic
+/// propagated, and every element produced before it was dropped.
+fn assert_panic_drops_everything<F>(live: &Rc<Cell<i32>>, f: F)
+where
+    F: FnOnce(),
+{
+    let result = std::panic::catch_unwind(AssertUnwindSafe(f));
+    assert!(result.is_err(), "panic must propagate");
+    assert_eq!(
+        live.get(),
+        0,
+        "every produced element must be dropped exactly once"
+    );
+}
+
+/// Drop-on-panic for the `*_static!` family.
+///
+/// This is the one documented behavioural *difference* of the macros: their
+/// unwind topology is a nest of locals, so elements drop newest-first instead
+/// of in slot order. Only the drop *count* is contractually guaranteed, which
+/// is exactly what these tests pin — a macro refactor that changed the unwind
+/// topology (for example replacing the fallible shapes' immediately-invoked
+/// closure) would otherwise ship with success-path coverage only.
+///
+/// Each case panics at the first, a middle, and the last generator call;
+/// `N == 4` therefore exercises three or four distinct positions.
+#[test]
+fn panic_in_successors_static_is_clean() {
+    for panic_at in 1..=3u64 {
+        let live = Rc::new(Cell::new(0));
+        let guard = Rc::clone(&live);
+        assert_panic_drops_everything(&live, move || {
+            let _arr: [DropCounted; 4] = array_successors_static!(
+                DropCounted::new(0, &guard),
+                |prev: &DropCounted| {
+                    let next = prev.value + 1;
+                    if next == panic_at {
+                        std::panic::panic_any("boom");
+                    }
+                    DropCounted::new(next, &guard)
+                },
+                4
+            );
+            unreachable!()
+        });
+    }
+}
+
+#[test]
+fn panic_in_successors_with_static_is_clean() {
+    // `first` panics before any element is produced.
+    let live = Rc::new(Cell::new(0));
+    let guard = Rc::clone(&live);
+    assert_panic_drops_everything(&live, move || {
+        let _arr: [DropCounted; 4] = array_successors_with_static!(
+            0u64,
+            |_seed: &u64| -> DropCounted { std::panic::panic_any("boom") },
+            |prev: &DropCounted| DropCounted::new(prev.value + 1, &guard),
+            4
+        );
+        unreachable!()
+    });
+
+    for panic_at in 1..=3u64 {
+        let live = Rc::new(Cell::new(0));
+        let guard = Rc::clone(&live);
+        assert_panic_drops_everything(&live, move || {
+            let _arr: [DropCounted; 4] = array_successors_with_static!(
+                0u64,
+                |seed: &u64| DropCounted::new(*seed, &guard),
+                |prev: &DropCounted| {
+                    let next = prev.value + 1;
+                    if next == panic_at {
+                        std::panic::panic_any("boom");
+                    }
+                    DropCounted::new(next, &guard)
+                },
+                4
+            );
+            unreachable!()
+        });
+    }
+}
+
+#[test]
+fn panic_in_unfold_static_is_clean() {
+    // `f` runs exactly `N = 4` times: first, two middles, last.
+    for panic_at in 1..=4u64 {
+        let live = Rc::new(Cell::new(0));
+        let guard = Rc::clone(&live);
+        assert_panic_drops_everything(&live, move || {
+            let _arr: [DropCounted; 4] = array_unfold_static!(
+                0u64,
+                |v: &mut u64| {
+                    *v += 1;
+                    if *v == panic_at {
+                        std::panic::panic_any("boom");
+                    }
+                    DropCounted::new(*v, &guard)
+                },
+                4
+            );
+            unreachable!()
+        });
+    }
+}
+
+#[test]
+fn panic_in_try_successors_static_is_clean() {
+    for panic_at in 1..=3u64 {
+        let live = Rc::new(Cell::new(0));
+        let guard = Rc::clone(&live);
+        assert_panic_drops_everything(&live, move || {
+            let _res: Option<[DropCounted; 4]> = try_array_successors_static!(
+                DropCounted::new(0, &guard),
+                |prev: &DropCounted| {
+                    let next = prev.value + 1;
+                    if next == panic_at {
+                        std::panic::panic_any("boom");
+                    }
+                    Some(DropCounted::new(next, &guard))
+                },
+                4
+            );
+            unreachable!()
+        });
+    }
+}
+
+#[test]
+fn panic_in_try_successors_with_static_is_clean() {
+    // `first` panics before any element is produced.
+    let live = Rc::new(Cell::new(0));
+    let guard = Rc::clone(&live);
+    assert_panic_drops_everything(&live, move || {
+        let _res: Option<[DropCounted; 4]> = try_array_successors_with_static!(
+            0u64,
+            |_seed: &u64| -> DropCounted { std::panic::panic_any("boom") },
+            |prev: &DropCounted| Some(DropCounted::new(prev.value + 1, &guard)),
+            4
+        );
+        unreachable!()
+    });
+
+    for panic_at in 1..=3u64 {
+        let live = Rc::new(Cell::new(0));
+        let guard = Rc::clone(&live);
+        assert_panic_drops_everything(&live, move || {
+            let _res: Option<[DropCounted; 4]> = try_array_successors_with_static!(
+                0u64,
+                |seed: &u64| DropCounted::new(*seed, &guard),
+                |prev: &DropCounted| {
+                    let next = prev.value + 1;
+                    if next == panic_at {
+                        std::panic::panic_any("boom");
+                    }
+                    Some(DropCounted::new(next, &guard))
+                },
+                4
+            );
+            unreachable!()
+        });
+    }
+}
+
+#[test]
+fn panic_in_try_unfold_static_is_clean() {
+    for panic_at in 1..=4u64 {
+        let live = Rc::new(Cell::new(0));
+        let guard = Rc::clone(&live);
+        assert_panic_drops_everything(&live, move || {
+            let _res: Option<[DropCounted; 4]> = try_array_unfold_static!(
+                0u64,
+                |v: &mut u64| {
+                    *v += 1;
+                    if *v == panic_at {
+                        std::panic::panic_any("boom");
+                    }
+                    Some(DropCounted::new(*v, &guard))
+                },
+                4
+            );
+            unreachable!()
+        });
+    }
+}
+
+/// Records *which* value dropped, so the documented drop **order** can be
+/// asserted, not just the count that `DropCounted` checks.
+struct OrderCounted {
+    value: u64,
+    log: Rc<RefCell<Vec<u64>>>,
+}
+
+impl Drop for OrderCounted {
+    fn drop(&mut self) {
+        self.log.borrow_mut().push(self.value);
+    }
+}
+
+impl OrderCounted {
+    fn new(value: u64, log: &Rc<RefCell<Vec<u64>>>) -> Self {
+        Self {
+            value,
+            log: Rc::clone(log),
+        }
+    }
+}
+
+/// The generic constructors declare the relay carrier *before* the staging
+/// array, so reverse-declaration drop order is: staging slots ascending, then
+/// the carrier. That is literally slot order — the crate only promises count,
+/// but the docs say "slot order", and this pins the claim so a future
+/// reordering of the two `let`s cannot silently flip it.
+///
+/// The literal-`N` macro chain is the documented exception: a nest of locals
+/// drops newest-first.
+#[test]
+fn generic_constructors_drop_in_slot_order() {
+    // Panic at succ step 2 of N = 4: slot 0 is staged, the carrier holds 1.
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let guard = Rc::clone(&log);
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _ = array_successors::<OrderCounted, _, 4>(OrderCounted::new(0, &guard), |prev| {
+            if prev.value == 1 {
+                std::panic::panic_any("boom");
+            }
+            OrderCounted::new(prev.value + 1, &guard)
+        });
+        unreachable!()
+    }));
+    assert!(result.is_err());
+    assert_eq!(
+        *log.borrow(),
+        [0, 1],
+        "generic constructors drop slots ascending, then the unstaged carrier"
+    );
+
+    // Early-`None` path: same order (slot 0, then the carrier 1).
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let guard = Rc::clone(&log);
+    let res: Option<[OrderCounted; 4]> =
+        try_array_successors(OrderCounted::new(0, &guard), |prev| {
+            if prev.value == 1 {
+                None
+            } else {
+                Some(OrderCounted::new(prev.value + 1, &guard))
+            }
+        });
+    assert!(res.is_none());
+    assert_eq!(*log.borrow(), [0, 1], "early exit keeps slot order");
+
+    // The macro family is the documented counter-example: newest first.
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let guard = Rc::clone(&log);
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _arr: [OrderCounted; 4] = array_successors_static!(
+            OrderCounted::new(0, &guard),
+            |p: &OrderCounted| {
+                if p.value == 1 {
+                    std::panic::panic_any("boom");
+                }
+                OrderCounted::new(p.value + 1, &guard)
+            },
+            4
+        );
+        unreachable!()
+    }));
+    assert!(result.is_err());
+    assert_eq!(
+        *log.borrow(),
+        [1, 0],
+        "the unrolled chain drops newest-first"
+    );
 }

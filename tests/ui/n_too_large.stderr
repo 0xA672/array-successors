@@ -1,0 +1,7 @@
+error: array-successors: the unrolled constructors need a literal `N` in `0..=32`; use the generic constructor for any other length
+ --> tests/ui/n_too_large.rs:7:27
+  |
+7 |     let _arr: [u64; 33] = array_successors_static!(1u64, |p: &u64| *p, 33);
+  |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `$crate::__as_bad_n` which comes from the expansion of the macro `array_successors_static` (in Nightly builds, run with -Z macro-backtrace for more info)

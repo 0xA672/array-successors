@@ -322,6 +322,16 @@ the generated assembly (`cargo asm`).*
   Reaching `N` deterministically needs the macro-unrolled literal-`N` route
   listed above (future work). When `succ` inlines, LLVM typically removes
   the dead pre-stores and the array costs `N` stores.
+* **`staged.map(|slot| …)` transpose (dead `None` write-backs)**: the
+  transpose currently moves each slot out with `take` and builds the result
+  with `array::from_fn`; each `take` stores a `None` back into a slot that is
+  about to die, and the code relies on LLVM deleting those stores. Consuming
+  the array with `array::map` (plus a counter for the panic index) would remove
+  the write-backs at the IR level. It was implemented and measured as an A/B:
+  **exactly instruction-count-neutral** (Callgrind `Ir`, rustc 1.95, opaque
+  `succ`), because the dead stores are already eliminated. Not adopted: it buys
+  no codegen and would make the *panic index* depend on `map`'s evaluation
+  order, weakening the order-independence guarantee for nothing.
 * **Index-aware `FnMut(usize, &T)` variants or a `collect_array` sugar
   trait**: API surface without a use case. The twelve constructors form
   the complete lattice {infallible, fallible} × {relay, seed-first,

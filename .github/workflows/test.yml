@@ -1,9 +1,21 @@
+# Mutable action refs are a supply-chain exposure in a repo whose gates are
+# `-D warnings` and strict provenance, so both actions are pinned to full
+# commit SHAs (bump deliberately via renovate/dependabot):
+#   actions/checkout           11d5960a326750d5838078e36cf38b85af677262  # v4
+#   dtolnay/rust-toolchain     df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master
+
 name: test
 
 on:
   push:
     branches: [main]
   pull_request:
+
+# A superseded run on the same ref carries no information: cancel it instead of
+# paying for two full test matrices.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -18,9 +30,10 @@ jobs:
   # generics, `core::array::from_fn` (1.63), `Option::take` (1.0), NLL borrows).
   msrv:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.63.0
       - run: cargo check --lib
@@ -31,17 +44,19 @@ jobs:
 
   no-std:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           targets: thumbv7em-none-eabi
       - run: cargo build --lib --target thumbv7em-none-eabi
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo test --lib
       # The frame-size guard proves release codegen matters for this crate's
       # assumptions; release-mode unit tests are the cheap complement (catches
@@ -54,39 +69,82 @@ jobs:
       # skipped by the default `--all-targets`; compile it explicitly so a
       # bench-only breakage cannot hide.
       - run: cargo check --benches --features bench
-      # Frame-size regression guard (x86_64 only; `#[ignore]`d by default).
-      # Must be `--release`: the RSP probe only sees the staging bytes when
-      # `array_successors` inlines into the probe, and a debug build's
-      # inflated frames would trip the bound.
+      # Frame-size regression guards (x86_64 only; `#[ignore]`d by default).
+      # Must be `--release`: the RSP probe only sees the staging bytes when the
+      # constructor inlines into the probe, and a debug build's inflated frames
+      # would trip the bound. Three shapes are pinned: the general constructor
+      # (2–3× staging), the literal-`N` chain and `_copy` (both 1×).
       - run: cargo test --release --test frame_size -- --ignored
+
+  # Deterministic codegen gate. `frame_size` pins stack usage; this pins
+  # instruction counts (Valgrind Callgrind `Ir`, exact and machine-independent)
+  # so a toolchain bump that kills the transpose fold or the dead-store
+  # elimination is caught instead of quietly shipping. The iai-callgrind
+  # suite measures only the benchmarked construction, so unlike wall-clock
+  # benches it needs no iteration-differencing trick to cancel process
+  # startup. The toolchain is pinned because Ir counts are only comparable
+  # across identical builds; moving it means confirming the new numbers with
+  # `cargo asm` first. `iai-callgrind-runner` is the binary the harness
+  # executes, and it must match the library's version exactly.
+  perf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.95.0
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: cargo install iai-callgrind-runner --version 0.16.1
+      - run: cargo bench --features bench --bench iai_successors
+
+  # Compile-fail UI tests for the `*_static!` macros' `N` contract
+  # (`tests/ui.rs`, via trybuild). The `.stderr` fixtures pin rustc's
+  # rendered diagnostics verbatim, which drifts between toolchain releases —
+  # so this target runs on the pinned toolchain only, not the floating stable
+  # of the `test` job. Regenerate the fixtures after a deliberate bump with
+  # `TRYBUILD=overwrite cargo +1.95.0 test --features ui --test ui`.
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.95.0
+      - run: cargo test --features ui --test ui
 
   clippy:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           components: clippy
-      # `--features bench` so the feature-gated bench target is linted too;
-      # `--all-targets` alone would skip it.
-      - run: cargo clippy --all-targets --features bench -- -D warnings
+      # `--features bench,ui` so the feature-gated bench targets and the
+      # trybuild UI test are linted too; `--all-targets` alone would skip
+      # them (their `required-features` is not satisfied).
+      - run: cargo clippy --all-targets --features bench,ui -- -D warnings
       # All twelve constructors already have `# Panics` sections, so this is a
       # hard gate rather than a soft warning.
       - run: cargo clippy --lib -- -D clippy::missing_panics_doc
 
   fmt:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           components: rustfmt
       - run: cargo fmt --all --check
 
   doc:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo doc --lib --no-deps
       # Intra-link-heavy docs: catch rotted links at PR time.
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --lib --no-deps
@@ -95,7 +153,9 @@ jobs:
   # on-disk file names do not match what the manifest uploads.
   package:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo package --allow-dirty --list
       - run: cargo package --allow-dirty --no-verify
+
